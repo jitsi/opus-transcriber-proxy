@@ -109,6 +109,9 @@ export function endpointPortError(url: URL, allowedPorts: number[]): string | nu
 	return `Agent endpoint port ${port} is not in the configured port list`;
 }
 
+/** The guard's answer for a host with no address: the one refusal that is about the endpoint, not its config. */
+export const ENDPOINT_HOST_UNRESOLVED = 'Agent endpoint host could not be resolved';
+
 export async function assertPublicEndpointHost(
 		host: string,
 		allowedHosts: string[],
@@ -132,7 +135,7 @@ export async function assertPublicEndpointHost(
 	try {
 		addresses = await lookup(host, { all: true });
 	} catch {
-		return 'Agent endpoint host could not be resolved';
+		return ENDPOINT_HOST_UNRESOLVED;
 	}
 
 	if (addresses.length === 0 || addresses.some(a => isPrivateAddress(a.address))) {

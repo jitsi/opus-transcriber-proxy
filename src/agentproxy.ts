@@ -21,6 +21,7 @@ import { AgentFanIn, defaultAgentFanIn } from './agent/fanIn';
 import { AgentMixer } from './agent/mix/Mixer';
 import { describeMixConfig, ResolvedMixConfig, resolveMixConfig } from './agent/mixConfig';
 import { AgentEncoding, opusPacketDurationMs } from './agent/mediaFormat';
+import type { AgentFailureCode } from './agent/ProvisioningClient';
 import { computeAudioLevel } from './OpusEncoder/audioLevel';
 import { RtpTimestamper, RTP_CLOCK_RATE, FRAME_DURATION_MS } from './RtpTimestamper';
 import { bytesToBase64, base64ToBytes } from './translate/base64';
@@ -760,16 +761,16 @@ export class AgentProxy extends Emitter {
 		// Close the bridge leg before reporting: the report makes jicofo drop the connect within milliseconds, and the
 		// bridge should see our terminal code rather than its own close racing it.
 		this.close(CLOSE_CODE_ENDPOINT_UNREACHABLE, reason);
-		this.reportTerminal('failed', reason);
+		this.reportTerminal('failed', reason, 'endpoint_unavailable');
 	}
 
 	/** Emits the session's terminal lifecycle state, once: an `end` after a failure, or a second `end`, changes nothing. */
-	private reportTerminal(state: 'failed' | 'ended', reason: string): void {
+	private reportTerminal(state: 'failed' | 'ended', reason: string, code?: AgentFailureCode): void {
 		if (this.terminalReported) {
 			return;
 		}
 		this.terminalReported = true;
-		this.emit('lifecycle', { state, reason });
+		this.emit('lifecycle', { state, reason, ...(code ? { code } : {}) });
 	}
 
 	private sendToEndpoint(message: Record<string, unknown>): void {
@@ -1038,7 +1039,7 @@ export class AgentProxy extends Emitter {
 		this.endpointClose = { code: CLOSE_CODE_POLICY_VIOLATION, reason: closeReason(reason) };
 		this.endpointStatus = 'failed';
 		this.close(CLOSE_CODE_ENDPOINT_UNREACHABLE, closeReason(reason));
-		this.reportTerminal('failed', reason);
+		this.reportTerminal('failed', reason, 'protocol_violation');
 	}
 
 	/** Called by the pacer as each frame becomes due: stamp RTP timing and emit toward the bridge. */
