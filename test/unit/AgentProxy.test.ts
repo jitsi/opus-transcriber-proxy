@@ -171,7 +171,7 @@ describe('AgentProxy', () => {
 		endpointWs.fire('error', { message: 'Unexpected server response: 401' });
 		endpointWs.fire('close', {});
 
-		expect(lifecycle).toEqual([ { state: 'failed', reason: 'endpoint refused: HTTP 401' } ]);
+		expect(lifecycle).toEqual([ { state: 'failed', reason: 'endpoint refused: HTTP 401', code: 'endpoint_unavailable' } ]);
 		expect(bridgeWs.closeCode).toBe(CLOSE_CODE_ENDPOINT_UNREACHABLE);
 		expect(bridgeWs.closeReason).toBe('endpoint refused: HTTP 401');
 	});
@@ -186,7 +186,7 @@ describe('AgentProxy', () => {
 
 		endpointWs.fire('error', { message: 'connect ECONNREFUSED 127.0.0.1:9094' });
 
-		expect(lifecycle).toEqual([ { state: 'failed', reason: 'endpoint unreachable' } ]);
+		expect(lifecycle).toEqual([ { state: 'failed', reason: 'endpoint unreachable', code: 'endpoint_unavailable' } ]);
 		expect(bridgeWs.closeCode).toBe(CLOSE_CODE_ENDPOINT_UNREACHABLE);
 		expect(bridgeWs.closeReason).toBe('endpoint unreachable');
 		// What the host logs: the proxy's own line, and the session's error event.
@@ -205,7 +205,7 @@ describe('AgentProxy', () => {
 		endpointWs.fire('error', { message: 'WebSocket was closed before the connection was established' });
 		endpointWs.fire('close', { code: 1006, reason: '', wasClean: false });
 
-		expect(lifecycle).toEqual([ { state: 'failed', reason: 'endpoint unreachable' } ]);
+		expect(lifecycle).toEqual([ { state: 'failed', reason: 'endpoint unreachable', code: 'endpoint_unavailable' } ]);
 		expect(bridgeWs.closeCode).toBe(CLOSE_CODE_ENDPOINT_UNREACHABLE);
 		expect(bridgeWs.closeReason).toBe('endpoint unreachable');
 		expect(runtime.logger.error).toHaveBeenCalledWith('agent: endpoint WebSocket error: WebSocket was closed before the connection was established');
@@ -222,7 +222,7 @@ describe('AgentProxy', () => {
 		proxy.on('error', () => undefined);
 		await settle();
 
-		expect(lifecycle).toEqual([ { state: 'failed', reason: 'endpoint unreachable' } ]);
+		expect(lifecycle).toEqual([ { state: 'failed', reason: 'endpoint unreachable', code: 'endpoint_unavailable' } ]);
 		expect(bridgeWs.closeReason).toBe('endpoint unreachable');
 		expect(runtime.logger.error).toHaveBeenCalledWith('agent: failed to open endpoint WebSocket: getaddrinfo ENOTFOUND bot.internal.example');
 	});
@@ -424,7 +424,7 @@ describe('AgentProxy', () => {
 
 			endpointWs.fire('close', { code: 1006, reason: '', wasClean: false });
 
-			expect(lifecycle).toEqual([ { state: 'failed', reason: 'endpoint unreachable' } ]);
+			expect(lifecycle).toEqual([ { state: 'failed', reason: 'endpoint unreachable', code: 'endpoint_unavailable' } ]);
 			expect(errors).toEqual([ 'endpoint closed before the handshake completed' ]);
 			expect(bridgeWs.closeCode).toBe(CLOSE_CODE_ENDPOINT_UNREACHABLE);
 		});
@@ -442,7 +442,7 @@ describe('AgentProxy', () => {
 		endpointWs.receive({ event: 'end' });
 		await settle();
 
-		expect(lifecycle).toEqual([ { state: 'failed', reason: 'endpoint refused: HTTP 401' } ]);
+		expect(lifecycle).toEqual([ { state: 'failed', reason: 'endpoint refused: HTTP 401', code: 'endpoint_unavailable' } ]);
 	});
 
 	it('reports ended once for repeated ends', async () => {
@@ -878,7 +878,7 @@ describe('AgentProxy', () => {
 
 				endpointWs.receive({ event: 'media', media: { payload } });
 
-				expect(lifecycle).toEqual([{ state: 'failed', reason: expect.stringMatching(/Opus packet/) }]);
+				expect(lifecycle).toEqual([{ state: 'failed', reason: expect.stringMatching(/Opus packet/), code: 'protocol_violation' }]);
 				expect(bridgeWs.closeCode).toBe(CLOSE_CODE_ENDPOINT_UNREACHABLE);
 				expect(endpointWs.closeCode).toBe(1008);
 				expect(endpointWs.closeReason).toBe(lifecycle[0].reason);
