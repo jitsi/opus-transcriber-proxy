@@ -22,8 +22,9 @@
  *
  * The hard requirement is **monotonicity**: the timestamp returned by
  * {@link nextFrameTimestamp} never decreases, no matter how the source delivers
- * audio. OpenAI streams a response faster than real time (a 2 s utterance can
- * arrive in ~200 ms), and successive responses are separated by real silence.
+ * audio. A source may deliver faster than real time (xAI: seconds of audio in a
+ * few hundred ms; OpenAI: a 400 ms chunk at once), and successive utterances are
+ * separated by real silence.
  * Naively resetting the timestamp from a wall clock at each response would let a
  * burst-ahead media position jump backwards on the next response — invalid RTP.
  *
@@ -84,6 +85,12 @@ export interface RtpFrameTiming {
 	 * frame arrival.
 	 */
 	bufferAheadMs: number;
+	/**
+	 * The idle time (ms) this frame was allowed as late delivery, with no gap inserted (see
+	 * `nextFrameTimestamp`); 0 for every other frame. For the caller to count: each such frame moves the
+	 * receiver's playout later by this much.
+	 */
+	lateMs: number;
 }
 
 export class RtpTimestamper {
@@ -119,7 +126,9 @@ export class RtpTimestamper {
 	 * up to `lateToleranceMs` of it inserts no gap: the frame keeps the next contiguous timestamp, so a
 	 * receiver's jitter buffer treats it as a late packet, plays everything and adapts, where a timestamp
 	 * jump would make it play a hole in the middle of a word. Playout is re-anchored to now, since the
-	 * receiver's playout has slipped by the wait. Beyond the tolerance the idle time is a gap as usual.
+	 * receiver's playout has slipped by the wait; the lateness is not made up later, so after such frames
+	 * the RTP timeline runs behind the wall clock by their sum (reported per frame as `lateMs`). Beyond the
+	 * tolerance the idle time is a gap as usual.
 	 */
 	nextFrameTimestamp(continuesSpeech = false): RtpFrameTiming {
 		const now = this.now();
@@ -128,7 +137,9 @@ export class RtpTimestamper {
 		}
 
 		const idleMs = now - this.playoutEndWall;
+		let lateMs = 0;
 		if (idleMs > this.gapThresholdMs && continuesSpeech && idleMs <= this.lateToleranceMs) {
+			lateMs = idleMs;
 			this.playoutEndWall = now;
 		} else if (idleMs > this.gapThresholdMs) {
 			// Source was silent longer than the buffered media — advance the RTP
@@ -144,6 +155,6 @@ export class RtpTimestamper {
 		this.sequenceNumber = (this.sequenceNumber + 1) & 0xffff;
 		// How long from now until the media buffered so far (through this frame) finishes playing.
 		const bufferAheadMs = Math.max(0, this.playoutEndWall - now);
-		return { timestamp, sequenceNumber: this.sequenceNumber, bufferAheadMs };
+		return { timestamp, sequenceNumber: this.sequenceNumber, bufferAheadMs, lateMs };
 	}
 }

@@ -29,6 +29,8 @@
  *  - a wall-clock idle longer than the buffered media inserts a proportional jump
  *    in the RTP timestamp (a real pause is preserved, not collapsed);
  *  - jitter below the gap threshold is treated as contiguous;
+ *  - a frame the caller says continues the previous one's speech gets no gap for arriving
+ *    late, up to the late tolerance, and playout is re-anchored to its arrival;
  *  - the sequence number increments from 0 and wraps as a uint16.
  *
  * A fake clock is injected so every assertion is deterministic.
@@ -171,6 +173,7 @@ describe('RtpTimestamper', () => {
 			const late = t.nextFrameTimestamp(true);
 			expect(late.timestamp).toBe(SAMPLES_PER_FRAME);
 			expect(late.bufferAheadMs).toBe(20);
+			expect(late.lateMs).toBe(180);
 			// Playout now runs from 200: a frame at 220 is on time, one at 400 without the flag is a gap from 240.
 			set(220);
 			expect(t.nextFrameTimestamp(true).timestamp).toBe(2 * SAMPLES_PER_FRAME);
@@ -178,12 +181,22 @@ describe('RtpTimestamper', () => {
 			expect(t.nextFrameTimestamp().timestamp).toBe(3 * SAMPLES_PER_FRAME + 160 * 48);
 		});
 
+		it('is late at exactly the tolerance', () => {
+			const { t, set } = withClock();
+			set(0);
+			t.nextFrameTimestamp();
+			set(20 + 500);
+			expect(t.nextFrameTimestamp(true)).toMatchObject({ timestamp: SAMPLES_PER_FRAME, lateMs: 500 });
+		});
+
 		it('is a gap all the same beyond the late tolerance', () => {
 			const { t, set } = withClock();
 			set(0);
 			t.nextFrameTimestamp();
 			set(20 + 501);
-			expect(t.nextFrameTimestamp(true).timestamp).toBe(SAMPLES_PER_FRAME + 501 * 48);
+			const gap = t.nextFrameTimestamp(true);
+			expect(gap.timestamp).toBe(SAMPLES_PER_FRAME + 501 * 48);
+			expect(gap.lateMs).toBe(0);
 		});
 
 		it('honours a custom late tolerance', () => {

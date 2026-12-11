@@ -206,15 +206,19 @@ export class TranslatorConnection {
 	private usageReportTimer?: ReturnType<typeof setInterval>;
 
 	private readonly rtpTimestamper: RtpTimestamper;
-	// Releases the encoded voice frames to the bridge at real time plus a small lead instead of as the provider
-	// delivers them. The providers stream faster than real time — xAI hands over each translated phrase, up to
+	// Releases the encoded voice frames to the bridge at real time plus a lead instead of as the provider
+	// delivers them. A provider may stream far faster than real time — xAI hands over each translated phrase, up to
 	// several seconds of audio, in one burst of a few hundred milliseconds — and a burst longer than a WebRTC
 	// client's jitter buffer (NetEQ: 200 packets, 4 s, by default) makes the client flush and lose part of the
 	// phrase, while the transcript arrives complete. Undefined when pacing is disabled (`paceLeadMs` 0).
 	private readonly pacer?: MediaPacer<VoiceFrame>;
-	// Whether the provider's audio held silence (a dropped DTX frame) since the last voice frame, or no voice
-	// frame has come yet. A voice frame with this unset continues the previous one's speech.
+	// Whether the previous voice frame's speech was broken off since it came: the provider's audio held
+	// silence (a dropped DTX frame), a delta failed to encode, the talk ended, or no voice frame has come yet.
+	// On a provider with continuous output a voice frame with this unset continues the previous one's speech.
 	private silenceSinceVoice = true;
+	/** Frames stamped as late and not as a pause (`RtpFrameTiming.lateMs`), and their total lateness; logged at close. */
+	private lateFrames = 0;
+	private lateFramesMs = 0;
 	private warnedPacerOverflow = false;
 	/** Frames the pacer dropped at its cap over the direction's life; reported at close. */
 	private pacerFramesDropped = 0;
@@ -859,7 +863,7 @@ export class TranslatorConnection {
 							}
 							// Adjacent to the previous voice frame in the provider's audio: if it reaches the
 							// timestamper late, that is late delivery and not a pause (see sendAudioFrame).
-							const continuesSpeech = !this.silenceSinceVoice;
+							const continuesSpeech = this.provider.continuousOutput && !this.silenceSinceVoice;
 							this.silenceSinceVoice = false;
 							if (this.pacer) {
 								this.pacer.push({ data: frame.data, audioLevel: frame.audioLevel, continuesSpeech });
@@ -868,6 +872,8 @@ export class TranslatorConnection {
 							}
 						}
 					} catch (error) {
+						// The audio of this delta is lost: what follows it does not continue what preceded it.
+						this.silenceSinceVoice = true;
 						this.logError(`Failed to encode audio delta:`, error);
 					}
 				}
@@ -952,11 +958,15 @@ export class TranslatorConnection {
 		// The RtpTimestamper produces a monotonic RTP timestamp (inserting a real-silence gap when the
 		// source idled longer than the buffered media — e.g. across the DTX frames the caller dropped) and a
 		// uint16 RTP sequence number. JVB's Conference.handleMediaMessage reinterprets `media.chunk` as that
-		// 16-bit RTP sequence number. A frame that continues the previous one's speech (no DTX frame was
-		// dropped between them) gets no gap for arriving a little late: OpenAI streams about 400 ms chunks at
-		// about real time and a chunk is often 100-200 ms late, which as a timestamp jump was a hole in the
-		// middle of a word, several times a minute.
-		const { timestamp, sequenceNumber: rtpSequenceNumber, bufferAheadMs } = this.rtpTimestamper.nextFrameTimestamp(continuesSpeech);
+		// 16-bit RTP sequence number. A frame that continues the previous one's speech (see silenceSinceVoice)
+		// gets no gap for arriving a little late: OpenAI streams about 400 ms chunks at about real time, and
+		// several times a minute one comes 100-200 ms after the audio before it has played out, which as a
+		// timestamp jump would be a hole in the middle of a word.
+		const { timestamp, sequenceNumber: rtpSequenceNumber, bufferAheadMs, lateMs } = this.rtpTimestamper.nextFrameTimestamp(continuesSpeech);
+		if (lateMs > 0) {
+			this.lateFrames++;
+			this.lateFramesMs += lateMs;
+		}
 
 		// First frame of a talk: emit the talk-start boundary at this frame's timestamp, and reset the run's
 		// mediaInfo accumulators. The end-of-utterance handler emits the matching talk-stop. Uses its own flag
@@ -1051,6 +1061,9 @@ export class TranslatorConnection {
 			return;
 		}
 		this.talkActive = false;
+		// The stop below tells the bridge the source went silent here, so a frame after it starts a new run
+		// after a gap, however soon it comes: it does not continue this talk's speech.
+		this.silenceSinceVoice = true;
 		// One past the end of the run: the last frame occupies [lastFrameTimestamp, lastFrameTimestamp + one frame),
 		// so its exclusive end (the next contiguous packet's timestamp) marks where the talk stops.
 		const stopTimestamp = this.lastFrameTimestamp + SAMPLES_PER_FRAME;
@@ -1150,6 +1163,15 @@ export class TranslatorConnection {
 				);
 			}
 			this.pacer.close();
+		}
+
+		if (this.lateFrames > 0) {
+			// How often the provider fell behind real time in the middle of speech: a few a minute is
+			// OpenAI's normal delivery, one per chunk is a provider running slower than real time.
+			this.runtime.logger.info(
+				`[${this.connectionId}] [${this.options.targetLanguage}] tag ${this.localTag}: ${this.lateFrames} late chunk(s) of ` +
+					`continuing speech, ${this.lateFramesMs} ms in total, stamped as contiguous`,
+			);
 		}
 
 		// Close any talk still in progress so a receiver isn't left believing the source is still sending after the

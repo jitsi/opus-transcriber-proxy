@@ -15,7 +15,7 @@
  */
 
 /**
- * Pacing tests for TranslatorConnection. The providers deliver translated audio faster than real time (xAI hands
+ * Pacing tests for TranslatorConnection. A provider may deliver translated audio far faster than real time (xAI hands
  * over a whole phrase, several seconds of audio, in one burst of a few hundred milliseconds), and a burst longer
  * than a WebRTC client's jitter buffer makes the client flush and lose part of it. So the connection queues the
  * encoded voice frames in a MediaPacer and releases one per 20 ms, at most `paceLeadMs` ahead of real time. The
@@ -61,6 +61,7 @@ function makeFakeWebSocket(): FakeWs {
 }
 
 let mockInDtx = false;
+let mockEncodeThrows = false;
 let encodedFrames = 0;
 
 function makeHarness(
@@ -99,7 +100,10 @@ function makeHarness(
 		createOpusEncoder: () =>
 			({
 				ready: Promise.resolve(),
-				encodeFrame: () => [{ data: new Uint8Array([encodedFrames++ & 0xff, 2, 3]), inDtx: mockInDtx, audioLevel: 23 }],
+				encodeFrame: () => {
+					if (mockEncodeThrows) throw new Error('encode failed');
+					return [{ data: new Uint8Array([encodedFrames++ & 0xff, 2, 3]), inDtx: mockInDtx, audioLevel: 23 }];
+				},
 				reset: () => {},
 				free: () => {},
 			}) as any,
@@ -118,6 +122,7 @@ describe('TranslatorConnection pacing', () => {
 	beforeEach(() => {
 		vi.useFakeTimers();
 		mockInDtx = false;
+		mockEncodeThrows = false;
 		encodedFrames = 0;
 	});
 	afterEach(() => {
@@ -126,8 +131,8 @@ describe('TranslatorConnection pacing', () => {
 	});
 
 	async function connect(
-		// These tests state the lead they measure against; the provider's own default has its test below.
-		paceLeadMs: number | undefined = 200,
+		// These tests state the lead they measure against; 'provider' leaves it unset, for the provider's default.
+		paceLeadMs: number | 'provider' = 200,
 		configOverrides: Partial<TranslationRuntime['config']> = {},
 	): Promise<{
 		conn: TranslatorConnection;
@@ -136,7 +141,7 @@ describe('TranslatorConnection pacing', () => {
 		starts: Array<[string, number]>;
 		stops: Array<[string, number, { bytesSent: number; duration: number }]>;
 	}> {
-		const { runtime, sockets } = makeHarness(paceLeadMs, configOverrides);
+		const { runtime, sockets } = makeHarness(paceLeadMs === 'provider' ? undefined : paceLeadMs, configOverrides);
 		const conn = new TranslatorConnection('55555555-a0', { targetLanguage: 'fr' }, runtime);
 		const media: Array<[number, number, number]> = [];
 		const starts: Array<[string, number]> = [];
@@ -441,5 +446,80 @@ describe('TranslatorConnection pacing', () => {
 		await vi.advanceTimersByTimeAsync(150);
 		ws.fireMessage(audioDelta());
 		expect(media[2][1] - media[1][1]).toBeGreaterThan(960 + 100 * 48);
+	});
+	it('keeps a late OpenAI chunk contiguous through the pacer at the default lead, and gaps a pause or a chunk that is too late', async () => {
+		const { ws, media } = await connect('provider');
+		const chunk = () => {
+			for (let i = 0; i < 20; i++) ws.fireMessage(audioDelta());
+		};
+		chunk(); // 400 ms of speech, forwarded at once
+		expect(media).toHaveLength(20);
+		await vi.advanceTimersByTimeAsync(550); // the next chunk comes 150 ms after the first has played out
+		chunk();
+		expect(media).toHaveLength(40);
+		expect(media[20][1] - media[19][1]).toBe(960);
+
+		// A pause in the provider's audio is a gap however short the wait.
+		await vi.advanceTimersByTimeAsync(400);
+		mockInDtx = true;
+		ws.fireMessage(audioDelta());
+		mockInDtx = false;
+		await vi.advanceTimersByTimeAsync(150);
+		chunk();
+		expect(media[40][1] - media[39][1]).toBeGreaterThan(960 + 100 * 48);
+	});
+
+	it('does not stamp a frame as late once its talk has ended', async () => {
+		// The talk timeout (300 ms here) is shorter than the late tolerance (500 ms): a frame 400 ms late finds the
+		// talk stopped, and the stop said the source went silent, so the frame starts a new talk after a gap.
+		const { ws, media, starts, stops } = await connect(0);
+		ws.fireMessage(audioDelta());
+		await vi.advanceTimersByTimeAsync(420);
+		expect(stops).toHaveLength(1);
+		ws.fireMessage(audioDelta());
+		expect(starts).toHaveLength(2);
+		expect(media[1][1] - media[0][1]).toBeGreaterThan(960 + 300 * 48);
+		expect(starts[1][1]).toBeGreaterThan(stops[0][1]);
+	});
+
+	it('does not stamp a frame as late after a delta that failed to encode', async () => {
+		const { ws, media } = await connect(0);
+		ws.fireMessage(audioDelta());
+		mockEncodeThrows = true;
+		ws.fireMessage(audioDelta()); // lost
+		mockEncodeThrows = false;
+		await vi.advanceTimersByTimeAsync(170);
+		ws.fireMessage(audioDelta());
+		expect(media).toHaveLength(2);
+		expect(media[1][1] - media[0][1]).toBeGreaterThan(960 + 100 * 48);
+	});
+
+	it('never stamps an xAI frame as late: xAI sends no silence between phrases, so the wait is a pause', async () => {
+		const { runtime, sockets } = makeHarness(0, { xaiApiKey: 'x-key' });
+		const conn = new TranslatorConnection('55555555-a0', { targetLanguage: 'fr', provider: 'xai' }, runtime);
+		const timestamps: number[] = [];
+		conn.onAudioFrame = (_tag, _seq, ts) => timestamps.push(ts);
+		await flushMicrotasks();
+		const ws = sockets[0];
+		ws.fireOpen();
+		ws.fireMessage(JSON.stringify({ type: 'session.created', session: { id: 's' } }));
+		ws.fireMessage(JSON.stringify({ type: 'session.updated', session: { id: 's' } }));
+		ws.fireMessage(audioDelta());
+		await vi.advanceTimersByTimeAsync(170);
+		ws.fireMessage(audioDelta());
+		expect(timestamps[1] - timestamps[0]).toBeGreaterThan(960 + 100 * 48);
+	});
+
+	it('logs at close how many late chunks were stamped as contiguous', async () => {
+		const { runtime, sockets } = makeHarness(0);
+		const conn = new TranslatorConnection('55555555-a0', { targetLanguage: 'fr' }, runtime);
+		conn.onAudioFrame = () => {};
+		await flushMicrotasks();
+		sockets[0].fireOpen();
+		sockets[0].fireMessage(audioDelta());
+		await vi.advanceTimersByTimeAsync(170);
+		sockets[0].fireMessage(audioDelta());
+		conn.close();
+		expect(runtime.logger.info).toHaveBeenCalledWith(expect.stringMatching(/1 late chunk\(s\) of continuing speech, 150 ms in total/));
 	});
 });

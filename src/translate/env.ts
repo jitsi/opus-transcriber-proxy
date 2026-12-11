@@ -32,24 +32,22 @@ export function parseIntOrUndefined(value: string | undefined): number | undefin
 }
 
 /**
- * The default lead of a pacer (ms): the agent's, and a translation provider's unless its spec says otherwise
- * (`TranslationProviderSpec.defaultPaceLeadMs`). See `TranslationRuntimeConfig.paceLeadMs`.
+ * The agent pacer's default lead (ms), and xAI's `TranslationProviderSpec.defaultPaceLeadMs`. See
+ * `TranslationRuntimeConfig.paceLeadMs`.
  */
 export const DEFAULT_PACE_LEAD_MS = 200;
+/** OpenAI's `TranslationProviderSpec.defaultPaceLeadMs`: twice the furthest its audio was seen ahead of real time. */
+export const OPENAI_DEFAULT_PACE_LEAD_MS = 1000;
 /** Below one 20 ms frame no frame could ever fit the lead; `MediaPacer` raises such a lead to one frame. */
 const MIN_PACE_LEAD_MS = 20;
 /** A lead this large exceeds the jitter buffer the pacer exists to protect (about 4 s); accepted, but warned. */
 const LARGE_PACE_LEAD_MS = 2000;
 
 /**
- * Parse a pacer lead variable (`TRANSLATION_PACE_LEAD_MS`, `AGENT_PACE_LEAD_MS`), saying through `warn` what a
- * value that is not what the operator meant is taken as: unset → the default; not a whole number → the default
- * (a typo must not silently change the lead); negative → the default (a typo such as -200 must not silently
- * remove the fix; 0 is the explicit off switch for translation, and for the agent the pacer raises 0 to one
- * frame); 1-19 → 20, the one-frame floor the pacer applies anyway; over 2 s → accepted with a warning. Shared
- * by the Node and Worker runtimes and by the agent config, so every lead is read the same way.
+ * The agent's pacer lead (`AGENT_PACE_LEAD_MS`): unset, or a value refused with a warning, is
+ * `DEFAULT_PACE_LEAD_MS`. The rules are `parsePaceLead`'s, shared with the translation lead.
  */
-export function parsePaceLeadMs(value: string | undefined, warn: (message: string) => void, name = 'TRANSLATION_PACE_LEAD_MS'): number {
+export function parsePaceLeadMs(value: string | undefined, warn: (message: string) => void, name = 'AGENT_PACE_LEAD_MS'): number {
 	return parsePaceLead(value, warn, name, DEFAULT_PACE_LEAD_MS, String(DEFAULT_PACE_LEAD_MS));
 }
 
@@ -59,9 +57,22 @@ export function parsePaceLeadMs(value: string | undefined, warn: (message: strin
  * (`TranslationProviderSpec.defaultPaceLeadMs`).
  */
 export function parseTranslationPaceLeadMs(value: string | undefined, warn: (message: string) => void): number | undefined {
-	return parsePaceLead(value, warn, 'TRANSLATION_PACE_LEAD_MS', undefined, "the provider's default");
+	return parsePaceLead(
+		value,
+		warn,
+		'TRANSLATION_PACE_LEAD_MS',
+		undefined,
+		`the provider's default (OpenAI ${OPENAI_DEFAULT_PACE_LEAD_MS}, xAI ${DEFAULT_PACE_LEAD_MS})`,
+	);
 }
 
+/**
+ * Parse a pacer lead variable, saying through `warn` what a value that is not what the operator meant is taken
+ * as: unset → the fallback; not a whole number → the fallback (a typo must not silently change the lead);
+ * negative → the fallback (a typo such as -200 must not silently remove the pacing; 0 is the explicit off switch
+ * for translation, and for the agent the pacer raises 0 to one frame); 1-19 → 20, the one-frame floor the pacer
+ * applies anyway; over 2 s → accepted with a warning. One set of rules for the translation and the agent lead.
+ */
 function parsePaceLead<T extends number | undefined>(
 	value: string | undefined,
 	warn: (message: string) => void,

@@ -12,7 +12,7 @@ Both providers serve the same realtime protocol: the client sends `session.updat
 Uses OpenAI's `gpt-realtime-translate` model over `wss://api.openai.com/v1/realtime/translations`.
 
 **Features:**
-- Continuous output audio, streamed faster than real time
+- Continuous output audio, delivered in chunks of about 400 ms at about real time
 - Sentence-level transcript fragments; no transcript-done event, so the final is assembled by the proxy
 - Fixed list of 13 target languages
 - Purpose-built model: the session accepts only the target language, no instructions, voice or modality settings
@@ -35,7 +35,7 @@ TRANSLATION_PROVIDER=openai
 - `session.update` is sent on socket open and audio flows at once (`handshake: 'open'`)
 - The transcript final is the run's fragments concatenated, emitted at the talk-stop silence boundary and on close (`finalizePendingTranscript`)
 - No idle close by default: billing is by audio duration, so a muted participant's open session costs nothing
-- Output audio arrives in chunks of about 400 ms at about real time, never more than about 0.5 s ahead and often 10-130 ms late (measured). The default pacer lead for OpenAI is therefore 1 s, which forwards the chunks as they arrive: the listener's jitter buffer adapts to the chunk pattern and hides the lateness, where pacing them out at a 200 ms lead exposed it as breaks in the voice. A chunk of continuing speech that is over 100 ms late (several a minute) keeps a contiguous RTP timestamp, so the listener's jitter buffer plays it late; it used to be stamped as a gap and heard as a hole in a word
+- Output audio arrives in chunks of about 400 ms at about real time: never more than about 0.5 s ahead, and many chunks 10-130 ms behind (measured). The default pacer lead for OpenAI is therefore 1 s, which forwards the chunks as they arrive: the listener's jitter buffer adapts to the chunk pattern and hides that lateness, where pacing the chunks out at a 200 ms lead exposes it as breaks in the voice. Several times a minute a chunk of continuing speech comes 100-200 ms after the audio before it has played out; it keeps a contiguous RTP timestamp, so the listener's jitter buffer plays it late, where a timestamp gap would be a hole in a word. The direction logs the count and total of these at close ("late chunk(s) of continuing speech")
 
 ### xAI
 Uses xAI's realtime translation (`grok-realtime-translation-fast`) over `wss://api.x.ai/v1/realtime/translations`.
@@ -109,6 +109,7 @@ The same KV namespace can also override the `/translate` settings (`OPENAI_TRANS
 | `serverTranscriptFinals` | no: finals assembled at the talk-stop silence | yes: `session.output_transcript.updated` |
 | `defaultIdleCloseMs` | 0 | 120 000 |
 | `defaultPaceLeadMs` | 1000: chunks pass through as they arrive | 200: bursts are paced |
+| `continuousOutput` | yes: pauses arrive as silence, so late speech can be told from a pause | no: nothing is sent between phrases |
 | `takesVoice` | false | true |
 | `buildSessionUpdate(lang, voice?)` | `{ audio: { output: { language } } }`; `voice` ignored | input/output PCM 24 kHz, `transcription: false`, and `voice`: the direction's (per-source), else `XAI_TRANSLATION_VOICE` unless refused, else none |
 
@@ -120,7 +121,7 @@ Everything else is provider-neutral and lives in `TranslatorConnection` and `Tra
 
 - Opus decoding of the speaker's audio and Opus re-encoding of the translated PCM, with DTX so silence frames are dropped
 - Talk boundaries (`talkStart` / `talkStop`) inferred from the translated voice going silent, since neither provider sends an audio boundary event
-- RTP timing from the `RtpTimestamper`, which stamps a pause in the provider's audio as a gap and speech that was only delivered late as contiguous
+- RTP timing from the `RtpTimestamper`, which stamps a pause as a gap and, on a provider with continuous output, speech that was only delivered late (by up to 500 ms, within a talk) as contiguous
 - Audio levels for the bridge's ssrc-audio-level extension
 - Usage reporting from the audio actually appended to the provider
 - Reopening a direction whose session went away on the source's next media frame, paced after a failure or a session the provider dropped before it was usable (within 10 s of creation and under 2 s of audio); the pacing is cleared once a session has carried 2 s of audio

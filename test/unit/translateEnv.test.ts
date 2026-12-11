@@ -58,7 +58,7 @@ describe('parsePaceLeadMs', () => {
 		for (const v of ['abc', '200ms', '1.5']) {
 			const { result, warnings } = parse(v);
 			expect(result).toBe(DEFAULT_PACE_LEAD_MS);
-			expect(warnings).toEqual([expect.stringMatching(new RegExp(`TRANSLATION_PACE_LEAD_MS=${v.replace('.', '\\.')} is not a whole number`))]);
+			expect(warnings).toEqual([expect.stringMatching(new RegExp(`AGENT_PACE_LEAD_MS=${v.replace('.', '\\.')} is not a whole number`))]);
 		}
 	});
 
@@ -108,7 +108,10 @@ describe('parseTranslationPaceLeadMs', () => {
 	});
 
 	it('warns and leaves the provider default for a value it refuses', () => {
-		expect(parse('abc')).toEqual({ result: undefined, warnings: [expect.stringMatching(/not a whole number.*provider's default/)] });
+		expect(parse('abc')).toEqual({
+			result: undefined,
+			warnings: [expect.stringMatching(/^TRANSLATION_PACE_LEAD_MS=abc is not a whole number.*provider's default \(OpenAI 1000, xAI 200\)/)],
+		});
 		expect(parse('-200')).toEqual({ result: undefined, warnings: [expect.stringMatching(/negative; using the provider's default/)] });
 	});
 });

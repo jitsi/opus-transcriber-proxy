@@ -682,6 +682,31 @@ describe('AgentProxy', () => {
 		}
 	});
 
+	it('starts after a gap what the agent says after a barge-in, however soon it comes', async () => {
+		vi.useFakeTimers();
+		try {
+			const proxy = createProxy({ paceLeadMs: 20 });
+			const frames: any[] = [];
+			proxy.on('audioFrame', (data: any) => frames.push(data));
+			encoder.encodeFrame.mockImplementation(() => [{ data: new Uint8Array([9, 9]), inDtx: false, audioLevel: 40 }]);
+			await settle();
+			bridgeWs.receive({ event: 'sources', exports: [], requests: ['agent1-a0'] });
+			endpointWs.fire('open', {});
+			await settle();
+
+			endpointWs.receive({ event: 'media', media: { payload: PCM_B64 } });
+			await vi.advanceTimersByTimeAsync(20);
+			endpointWs.receive({ event: 'clear' });
+			await vi.advanceTimersByTimeAsync(150);
+			endpointWs.receive({ event: 'media', media: { payload: PCM_B64 } }); // a new answer, not the old one late
+			await vi.advanceTimersByTimeAsync(20);
+			expect(frames.length).toBe(2);
+			expect(frames[1].timestamp - frames[0].timestamp).toBeGreaterThan(960 + 100 * 48);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it('encodes customer audio and emits it with talk boundaries on the agent tag', async () => {
 		const proxy = createProxy();
 		const frames: any[] = [];
@@ -779,6 +804,31 @@ describe('AgentProxy', () => {
 
 			expect(frames.length).toBe(0);
 			expect(bridgeWs.closed).toBe(false);
+		});
+
+		it('stamps a late packet of the same speech contiguously, and a packet after a DTX packet as a gap', async () => {
+			vi.useFakeTimers(); // before the proxy exists: its timestamper takes the clock at construction
+			try {
+				const proxy = await openOpusProxy();
+				const frames: any[] = [];
+				proxy.on('audioFrame', (data: any) => frames.push(data));
+				const send = (packet: Buffer) => endpointWs.receive({ event: 'media', media: { payload: packet.toString('base64') } });
+				send(OPUS_20MS);
+				await vi.advanceTimersByTimeAsync(170);
+				send(OPUS_20MS);
+				await vi.advanceTimersByTimeAsync(20);
+				expect(frames.length).toBe(2);
+				expect(frames[1].timestamp - frames[0].timestamp).toBe(960);
+
+				send(Buffer.from([0xf8])); // DTX: the agent paused
+				await vi.advanceTimersByTimeAsync(150);
+				send(OPUS_20MS);
+				await vi.advanceTimersByTimeAsync(20);
+				expect(frames.length).toBe(3);
+				expect(frames[2].timestamp - frames[1].timestamp).toBeGreaterThan(960 + 100 * 48);
+			} finally {
+				vi.useRealTimers();
+			}
 		});
 
 		it('forwards a participant packet whose chunk and timestamp are decimal strings, as numbers', async () => {
