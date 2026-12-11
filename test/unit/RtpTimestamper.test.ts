@@ -18,13 +18,13 @@
  * Tests for RtpTimestamper — the RTP timestamp / sequence-number generator on the
  * translation return path (src/RtpTimestamper.ts).
  *
- * The OpenAI translation output is bursty and not real-time: a whole utterance can
- * arrive far faster than it plays, and successive utterances are separated by real
+ * A provider's output may be bursty (xAI: a whole phrase far faster than it plays;
+ * OpenAI: a 400 ms chunk at once), and successive utterances are separated by real
  * silence. These tests pin the behaviour the JVB return path depends on:
  *
  *  - the timestamp NEVER decreases, even when many frames are produced at the same
  *    wall-clock instant (a burst delivered faster than real time);
- *  - consecutive OpenAI chunks whose inter-arrival gap is shorter than the audio
+ *  - consecutive chunks whose inter-arrival gap is shorter than the audio
  *    already buffered for playout produce ONE continuous RTP timeline (no gap);
  *  - a wall-clock idle longer than the buffered media inserts a proportional jump
  *    in the RTP timestamp (a real pause is preserved, not collapsed);

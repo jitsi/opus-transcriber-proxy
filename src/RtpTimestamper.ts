@@ -25,8 +25,8 @@
  * audio. A source may deliver faster than real time (xAI: seconds of audio in a
  * few hundred ms; OpenAI: a 400 ms chunk at once), and successive utterances are
  * separated by real silence.
- * Naively resetting the timestamp from a wall clock at each response would let a
- * burst-ahead media position jump backwards on the next response — invalid RTP.
+ * Naively resetting the timestamp from a wall clock at each utterance would let a
+ * burst-ahead media position jump backwards on the next utterance — invalid RTP.
  *
  * The model is a **media-playout clock**: {@link playoutEndWall} tracks the
  * wall-clock instant at which the media emitted so far would finish playing.
@@ -41,7 +41,7 @@
  *   - `now - playoutEndWall > gapThresholdMs` — the source went idle for longer
  *     than the buffered media (a real pause between utterances). Insert that
  *     silence as a proportional jump in the RTP timestamp, so a 10 s gap between
- *     responses is reflected as ~10 s of RTP time rather than being collapsed.
+ *     utterances is reflected as ~10 s of RTP time rather than being collapsed.
  *     The exception is a frame the caller knows to continue the previous one's
  *     speech, which was only delivered late: see {@link nextFrameTimestamp}.
  *
@@ -122,7 +122,7 @@ export class RtpTimestamper {
 	 *
 	 * `continuesSpeech` says the source produced no silence between the previous frame and this one: the
 	 * two are adjacent in the source's own audio. Idle time before such a frame is then late delivery, not
-	 * a pause (a source that streams at about real time in chunks is a little late every few seconds), and
+	 * a pause (a source that streams at about real time in chunks is late by more than the gap threshold several times a minute), and
 	 * up to `lateToleranceMs` of it inserts no gap: the frame keeps the next contiguous timestamp, so a
 	 * receiver's jitter buffer treats it as a late packet, plays everything and adapts, where a timestamp
 	 * jump would make it play a hole in the middle of a word. Playout is re-anchored to now, since the

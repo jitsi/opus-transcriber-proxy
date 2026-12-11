@@ -352,6 +352,22 @@ describe('MediaPacer', () => {
 		expect(pacer.aheadMs).toBe(0);
 	});
 
+	it('aheadMs counts frames and not marks, and follows clear and flush', () => {
+		const cleared = manualPacer(200);
+		for (let i = 0; i < 30; i++) cleared.pacer.push(frame(i));
+		cleared.pacer.mark('a');
+		expect(cleared.pacer.aheadMs).toBe(600);
+		cleared.pacer.clear(); // the queue goes; what was released is still playing out
+		expect(cleared.pacer.aheadMs).toBe(200);
+		cleared.advance(300);
+		expect(cleared.pacer.aheadMs).toBe(0);
+
+		const flushed = manualPacer(200);
+		for (let i = 0; i < 30; i++) flushed.pacer.push(frame(i));
+		flushed.pacer.flush(); // everything released at once: all of it is in flight
+		expect(flushed.pacer.aheadMs).toBe(600);
+	});
+
 	describe('setLeadMs', () => {
 		it('a shorter lead releases nothing more until playout has come within it', () => {
 			const { pacer, released, advance } = manualPacer(1000);
@@ -374,7 +390,7 @@ describe('MediaPacer', () => {
 			expect(released).toHaveLength(50);
 		});
 
-		it('refuses a negative lead, raises one under a frame to a frame, and does nothing once closed', () => {
+		it('refuses a negative lead and raises one under a frame to a frame', () => {
 			const { pacer, released } = manualPacer(100);
 			expect(() => pacer.setLeadMs(-1)).toThrow(RangeError);
 			pacer.setLeadMs(0);

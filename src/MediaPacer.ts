@@ -26,11 +26,12 @@
  * default) overflows and flushes, so the listener hears only part of the burst while the
  * transcript, which travels over signalling, arrives complete. The pacer holds encoded frames in
  * a queue and releases one frame per `frameDurationMs` (default 20 ms) of wall-clock time, allowing
- * at most `leadMs` of media to be in flight ahead of real time (a small cushion against scheduler
- * jitter). The lead is never less than one frame: with less, no frame could ever fit the budget and
+ * at most the lead (`leadMs`, changeable with `setLeadMs`) of media to be in flight ahead of real
+ * time. A short lead is a cushion against scheduler jitter; an owner may set a long one to pass a
+ * stream that keeps to about real time through unheld. The lead is never less than one frame: with less, no frame could ever fit the budget and
  * nothing would be released; a negative lead is a construction error.
- * `clear()` drops every queued frame (queued marks are flushed, see below) — only the ≤ `leadMs`
- * already released can still play out downstream.
+ * `clear()` drops every queued frame (queued marks are flushed, see below) — only what was already
+ * released (at most the lead in force when it went out) can still play out downstream.
  *
  * `mark(name)` enqueues a playback checkpoint behind the audio queued so far; `onMark` fires when
  * the queue drains past it (approximately when that audio has been *sent*, not when remote
@@ -42,7 +43,7 @@
  * strand the rest of the queue (nor, at close, abort the owner's teardown). Without an `onError`
  * the throw propagates as it would from any callback, and the rest of the queue waits for the
  * next push. `onOverflow` is not guarded: it runs inside `push`, which has a caller. A callback
- * may call back into the pacer (`push`, `clear`, `close`); a release loop checks `closed` before
+ * may call back into the pacer (`push`, `clear`, `close`, `setLeadMs`); a release loop checks `closed` before
  * each item, so a close from inside a callback ends the loop.
  *
  * Used by `AgentProxy` (the agent's return path) and `TranslatorConnection` (translated audio).
@@ -58,7 +59,8 @@ export interface MediaPacerOptions<F> {
 	/** A frame is due to be sent to the bridge. The pacer's one output. */
 	onFrame: (frame: F) => void;
 	/**
-	 * How much media (ms) may be released ahead of real time. Default 200. Must not be negative (a
+	 * The initial lead: how much media (ms) may be released ahead of real time. Default 200; see
+	 * `setLeadMs`. Must not be negative (a
 	 * RangeError); 0 and anything below one frame (`frameDurationMs`) are raised to one frame, see the
 	 * class doc. "Pacing off" is the owner's decision (no pacer), not a lead of 0.
 	 */
