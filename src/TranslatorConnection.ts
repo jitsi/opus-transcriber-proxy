@@ -108,6 +108,19 @@ export type TranslatorCloseReason = 'local' | 'remote' | 'rejected' | 'idle' | '
  */
 const SESSION_USABLE_AUDIO_SAMPLES = 24000 * 2;
 
+// Input stall fill. A muted participant's frames simply stop, and both providers work on the audio they are
+// given, not on wall-clock time: with nothing appended they never hear the pause that ends the phrase, so the
+// translation of the last words stayed inside the provider until the speaker unmuted and was heard then, ahead
+// of the new speech. Measured on both providers: a phrase cut off by a 12 s stall came out 0.7-2.3 s after
+// frames resumed, and within about a second of the stall once silence followed it. So when no frame has
+// arrived for INPUT_STALL_MS the connection appends the silence that real time has put there, in step with the
+// clock, up to INPUT_STALL_FILL_MAX_MS per stall (xAI endpoints a phrase at about 400 ms of silence; 1 s
+// flushed both providers). A short network stall therefore gets only as much silence as it lasted.
+const INPUT_STALL_MS = 200;
+const INPUT_STALL_FILL_INTERVAL_MS = 100;
+const INPUT_STALL_FILL_MAX_MS = 1000;
+const INPUT_SAMPLES_PER_MS = 24;
+
 /**
  * A provider close on a connection younger than this is `rejected`, not `remote`, and so is paced by
  * the owner. It covers a close mid-handshake, right after it, and after a short run of audio: a
@@ -182,6 +195,13 @@ export class TranslatorConnection {
 
 	/** The order of the source's packets by `chunk`; it also recognises a numbering that started again. */
 	private chunkOrder = new ChunkOrder();
+	// Input stall fill (see INPUT_STALL_MS): the pending check, the time up to which the provider's input is
+	// accounted for (the last frame, or the end of the silence appended since), and the silence appended in
+	// the current stall. The timer is armed by a frame only when none is pending, so the hot path sets no
+	// timer per frame.
+	private stallTimer?: ReturnType<typeof setTimeout>;
+	private inputCoveredUntil = 0;
+	private stallFilledMs = 0;
 	private lastTimestamp: number = -1;
 	private warnedChunkRestart = false;
 	private lastOpusFrameSize: number = -1;
@@ -551,6 +571,11 @@ export class TranslatorConnection {
 
 		this._lastMediaTime = Date.now();
 		this.idleSince = this._lastMediaTime;
+		this.inputCoveredUntil = this._lastMediaTime;
+		this.stallFilledMs = 0;
+		if (this.stallTimer === undefined) {
+			this.armStallTimer(INPUT_STALL_MS);
+		}
 
 		let opusFrame: Uint8Array;
 
@@ -605,6 +630,42 @@ export class TranslatorConnection {
 			}
 		} else {
 			this.log(`Not queueing opus frame for tag: ${this.localTag}: decoder ${this.decoderStatus}`);
+		}
+	}
+
+	private armStallTimer(delayMs: number): void {
+		this.stallTimer = setTimeout(() => this.checkInputStall(), delayMs);
+		unrefTimer(this.stallTimer);
+	}
+
+	/**
+	 * Append silence to the provider while the source sends nothing (see INPUT_STALL_MS), so the provider
+	 * hears the pause and finishes the phrase it holds. The silence is not billed and does not count toward
+	 * the session being usable: it is not the participant's audio.
+	 */
+	private checkInputStall(): void {
+		this.stallTimer = undefined;
+		if (this.isClosed) return;
+		const now = Date.now();
+		const sinceMedia = now - this._lastMediaTime;
+		if (sinceMedia < INPUT_STALL_MS) {
+			// Frames arrived since the timer was set: look again once the newest could have stalled.
+			this.armStallTimer(INPUT_STALL_MS - sinceMedia);
+			return;
+		}
+		// Whole 20 ms frames only; the remainder stays uncovered and goes out with the next fill.
+		const fillMs = Math.min(now - this.inputCoveredUntil, INPUT_STALL_FILL_MAX_MS - this.stallFilledMs);
+		const frames = Math.floor(fillMs / FRAME_DURATION_MS);
+		if (frames > 0 && this.connectionStatus === 'connected' && this.providerWebSocket) {
+			const ms = frames * FRAME_DURATION_MS;
+			this.sendAudioToProvider(safeToBase64(new Uint8Array(ms * INPUT_SAMPLES_PER_MS * 2)), 0);
+			this.inputCoveredUntil += ms;
+			this.stallFilledMs += ms;
+		}
+		// Until the budget is spent; the next frame starts a new stall check. A session still connecting keeps
+		// the timer too, so a stall that began during the handshake is filled once the audio before it went out.
+		if (this.stallFilledMs < INPUT_STALL_FILL_MAX_MS) {
+			this.armStallTimer(INPUT_STALL_FILL_INTERVAL_MS);
 		}
 	}
 
@@ -1085,6 +1146,10 @@ export class TranslatorConnection {
 		if (this.idleTimer !== undefined) {
 			clearInterval(this.idleTimer);
 			this.idleTimer = undefined;
+		}
+		if (this.stallTimer !== undefined) {
+			clearTimeout(this.stallTimer);
+			this.stallTimer = undefined;
 		}
 
 		// Stop the periodic usage timer and flush the final remaining delta for this direction. Every
