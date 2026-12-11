@@ -650,6 +650,38 @@ describe('AgentProxy', () => {
 		}
 	});
 
+	it('stamps agent speech that arrives late contiguously, and a pause the agent sent as a gap', async () => {
+		vi.useFakeTimers();
+		try {
+			const proxy = createProxy({ paceLeadMs: 20 });
+			const frames: any[] = [];
+			proxy.on('audioFrame', (data: any) => frames.push(data));
+			const dtx: boolean[] = [];
+			encoder.encodeFrame.mockImplementation(() => [{ data: new Uint8Array([9, 9]), inDtx: dtx.shift() ?? false, audioLevel: 40 }]);
+			await settle();
+			bridgeWs.receive({ event: 'sources', exports: [], requests: ['agent1-a0'] });
+			endpointWs.fire('open', {});
+			await settle();
+
+			endpointWs.receive({ event: 'media', media: { payload: PCM_B64 } });
+			await vi.advanceTimersByTimeAsync(170); // the next 20 ms of the same speech is 150 ms late
+			endpointWs.receive({ event: 'media', media: { payload: PCM_B64 } });
+			await vi.advanceTimersByTimeAsync(20);
+			expect(frames.length).toBe(2);
+			expect(frames[1].timestamp - frames[0].timestamp).toBe(960);
+
+			dtx.push(true); // silence from the agent, dropped; what follows it is after a pause
+			endpointWs.receive({ event: 'media', media: { payload: PCM_B64 } });
+			await vi.advanceTimersByTimeAsync(150);
+			endpointWs.receive({ event: 'media', media: { payload: PCM_B64 } });
+			await vi.advanceTimersByTimeAsync(20);
+			expect(frames.length).toBe(3);
+			expect(frames[2].timestamp - frames[1].timestamp).toBeGreaterThan(960 + 100 * 48);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it('encodes customer audio and emits it with talk boundaries on the agent tag', async () => {
 		const proxy = createProxy();
 		const frames: any[] = [];

@@ -161,4 +161,49 @@ describe('RtpTimestamper', () => {
 			prev = timestamp;
 		}
 	});
+	describe('a frame that continues the previous one\'s speech', () => {
+		it('gets no gap for arriving late, and re-anchors playout to its arrival', () => {
+			const { t, set } = withClock();
+			set(0);
+			expect(t.nextFrameTimestamp().timestamp).toBe(0);
+			// Playout ended at 20; the next frame of the same speech arrives at 200, 180 ms late.
+			set(200);
+			const late = t.nextFrameTimestamp(true);
+			expect(late.timestamp).toBe(SAMPLES_PER_FRAME);
+			expect(late.bufferAheadMs).toBe(20);
+			// Playout now runs from 200: a frame at 220 is on time, one at 400 without the flag is a gap from 240.
+			set(220);
+			expect(t.nextFrameTimestamp(true).timestamp).toBe(2 * SAMPLES_PER_FRAME);
+			set(400);
+			expect(t.nextFrameTimestamp().timestamp).toBe(3 * SAMPLES_PER_FRAME + 160 * 48);
+		});
+
+		it('is a gap all the same beyond the late tolerance', () => {
+			const { t, set } = withClock();
+			set(0);
+			t.nextFrameTimestamp();
+			set(20 + 501);
+			expect(t.nextFrameTimestamp(true).timestamp).toBe(SAMPLES_PER_FRAME + 501 * 48);
+		});
+
+		it('honours a custom late tolerance', () => {
+			let now = 0;
+			const t = new RtpTimestamper({ now: () => now, lateToleranceMs: 150 });
+			t.nextFrameTimestamp();
+			now = 20 + 150;
+			expect(t.nextFrameTimestamp(true).timestamp).toBe(SAMPLES_PER_FRAME);
+			now += 20 + 151;
+			expect(t.nextFrameTimestamp(true).timestamp).toBe(2 * SAMPLES_PER_FRAME + 151 * 48);
+		});
+
+		it('changes nothing while the source is ahead of real time or within the jitter threshold', () => {
+			const { t, set } = withClock();
+			set(0);
+			t.nextFrameTimestamp();
+			set(100); // 80 ms late: under the threshold, contiguous either way, playout not re-anchored
+			expect(t.nextFrameTimestamp(true).timestamp).toBe(SAMPLES_PER_FRAME);
+			set(141); // playout ended at 40; 101 ms idle without the flag is a gap
+			expect(t.nextFrameTimestamp().timestamp).toBe(2 * SAMPLES_PER_FRAME + 101 * 48);
+		});
+	});
 });

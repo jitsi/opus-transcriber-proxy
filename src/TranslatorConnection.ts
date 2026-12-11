@@ -15,7 +15,6 @@
  */
 
 import { RtpTimestamper, RTP_CLOCK_RATE, FRAME_DURATION_MS } from './RtpTimestamper';
-import { DEFAULT_PACE_LEAD_MS } from './translate/env';
 import { MediaPacer } from './MediaPacer';
 import { bytesToBase64, base64ToBytes } from './translate/base64';
 import { unrefTimer } from './translate/timers';
@@ -23,7 +22,7 @@ import { ChunkOrder } from './translate/chunkOrder';
 import { wireInteger } from './translate/wireInteger';
 import { markVoiceRefused, refusedVoiceOf } from './translate/voices';
 import type { IOpusDecoder } from './OpusDecoder/opusTypes';
-import type { IOpusEncoder, EncodedFrame } from './OpusEncoder/opusEncoderTypes';
+import type { IOpusEncoder } from './OpusEncoder/opusEncoderTypes';
 import type { IWebSocket, MetricBatcher, TranslationRuntime } from './translate/runtime';
 import { describeErrorFrame, describeParseFailure } from './errorFrame';
 import {
@@ -144,6 +143,14 @@ export interface TranslatorConnectionOptions {
 	onUsageReport?: (durationSeconds: number, targetLanguage: string) => void;
 }
 
+/** A voice frame on its way to the bridge: what `sendAudioFrame` needs of an `EncodedFrame`. */
+interface VoiceFrame {
+	data: Uint8Array;
+	audioLevel: number;
+	/** No silence in the provider's audio between the previous voice frame and this one. */
+	continuesSpeech: boolean;
+}
+
 export class TranslatorConnection {
 	private static connectionCounter = 0;
 	private connectionId: string;
@@ -204,7 +211,10 @@ export class TranslatorConnection {
 	// several seconds of audio, in one burst of a few hundred milliseconds — and a burst longer than a WebRTC
 	// client's jitter buffer (NetEQ: 200 packets, 4 s, by default) makes the client flush and lose part of the
 	// phrase, while the transcript arrives complete. Undefined when pacing is disabled (`paceLeadMs` 0).
-	private readonly pacer?: MediaPacer<EncodedFrame>;
+	private readonly pacer?: MediaPacer<VoiceFrame>;
+	// Whether the provider's audio held silence (a dropped DTX frame) since the last voice frame, or no voice
+	// frame has come yet. A voice frame with this unset continues the previous one's speech.
+	private silenceSinceVoice = true;
 	private warnedPacerOverflow = false;
 	/** Frames the pacer dropped at its cap over the direction's life; reported at close. */
 	private pacerFramesDropped = 0;
@@ -295,18 +305,18 @@ export class TranslatorConnection {
 		this.provider = getTranslationProvider(options.provider ?? defaultTranslationProvider(runtime.config), runtime.config);
 		this.measureLatency = runtime.config.debug;
 		this.talkSilenceTimeoutMs = runtime.config.talkSilenceTimeoutMs ?? 350;
-		const paceLeadMs = runtime.config.paceLeadMs ?? DEFAULT_PACE_LEAD_MS;
+		const paceLeadMs = runtime.config.paceLeadMs ?? this.provider.defaultPaceLeadMs;
 		// The timestamper keeps its default gap threshold with the pacer in front: paced frames reach it a full
 		// lead ahead of their playout, so an event-loop stall registers only as idle time beyond the lead, and
 		// the threshold absorbs a stall of up to the lead plus itself before a silence gap is spliced in.
 		this.rtpTimestamper = new RtpTimestamper();
 		if (paceLeadMs > 0) {
-			this.pacer = new MediaPacer<EncodedFrame>({
+			this.pacer = new MediaPacer<VoiceFrame>({
 				leadMs: paceLeadMs,
 				frameDurationMs: FRAME_DURATION_MS,
 				maxQueuedFrames: MAX_PACED_FRAMES,
 				overflowDropFrames: OVERFLOW_DROP_FRAMES,
-				onFrame: (frame) => this.sendAudioFrame(frame.data, frame.audioLevel),
+				onFrame: (frame) => this.sendAudioFrame(frame.data, frame.audioLevel, frame.continuesSpeech),
 			});
 			// One line for the first failure and a total at close: a deterministic throw would otherwise log
 			// once per released frame, 50 a second per direction, and 150 in a row at a close-time flush.
@@ -844,12 +854,17 @@ export class TranslatorConnection {
 							// inserts the real gap when voice resumes — so a live mic's continuous ambient/near-silent
 							// output no longer holds the talk open forever, and no silence packets are sent downstream.
 							if (frame.inDtx) {
+								this.silenceSinceVoice = true;
 								continue;
 							}
+							// Adjacent to the previous voice frame in the provider's audio: if it reaches the
+							// timestamper late, that is late delivery and not a pause (see sendAudioFrame).
+							const continuesSpeech = !this.silenceSinceVoice;
+							this.silenceSinceVoice = false;
 							if (this.pacer) {
-								this.pacer.push(frame);
+								this.pacer.push({ data: frame.data, audioLevel: frame.audioLevel, continuesSpeech });
 							} else {
-								this.sendAudioFrame(frame.data, frame.audioLevel);
+								this.sendAudioFrame(frame.data, frame.audioLevel, continuesSpeech);
 							}
 						}
 					} catch (error) {
@@ -933,12 +948,15 @@ export class TranslatorConnection {
 	 * talk silence timer and emit it. Reached from the pacer's release (the normal path, at real time plus the
 	 * lead) or directly when pacing is disabled. DTX frames never get here.
 	 */
-	private sendAudioFrame(opusFrame: Uint8Array, audioLevel: number): void {
+	private sendAudioFrame(opusFrame: Uint8Array, audioLevel: number, continuesSpeech: boolean): void {
 		// The RtpTimestamper produces a monotonic RTP timestamp (inserting a real-silence gap when the
 		// source idled longer than the buffered media — e.g. across the DTX frames the caller dropped) and a
 		// uint16 RTP sequence number. JVB's Conference.handleMediaMessage reinterprets `media.chunk` as that
-		// 16-bit RTP sequence number.
-		const { timestamp, sequenceNumber: rtpSequenceNumber, bufferAheadMs } = this.rtpTimestamper.nextFrameTimestamp();
+		// 16-bit RTP sequence number. A frame that continues the previous one's speech (no DTX frame was
+		// dropped between them) gets no gap for arriving a little late: OpenAI streams about 400 ms chunks at
+		// about real time and a chunk is often 100-200 ms late, which as a timestamp jump was a hole in the
+		// middle of a word, several times a minute.
+		const { timestamp, sequenceNumber: rtpSequenceNumber, bufferAheadMs } = this.rtpTimestamper.nextFrameTimestamp(continuesSpeech);
 
 		// First frame of a talk: emit the talk-start boundary at this frame's timestamp, and reset the run's
 		// mediaInfo accumulators. The end-of-utterance handler emits the matching talk-stop. Uses its own flag

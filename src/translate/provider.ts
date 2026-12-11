@@ -33,6 +33,7 @@
 //   idle direction is closed proactively (`defaultIdleCloseMs`) and reopened on the next frame.
 
 import type { TranslationRuntimeConfig } from './runtime';
+import { DEFAULT_PACE_LEAD_MS } from './env';
 import { isValidTargetLanguage } from '../textTranslate/TextTranslator';
 import { isVoiceRefused } from './voices';
 
@@ -57,6 +58,9 @@ export const XAI_TRANSLATIONS_ENDPOINT = 'wss://api.x.ai/v1/realtime/translation
  */
 export const XAI_DEFAULT_IDLE_CLOSE_MS = 120_000;
 
+/** OpenAI's pacer lead (see `TranslationProviderSpec.defaultPaceLeadMs`): twice the furthest it was seen ahead. */
+export const OPENAI_DEFAULT_PACE_LEAD_MS = 1000;
+
 export interface TranslationProviderSpec {
 	readonly id: TranslationProviderId;
 	/** Display name for log lines. */
@@ -78,6 +82,16 @@ export interface TranslationProviderSpec {
 	readonly serverTranscriptFinals: boolean;
 	/** Idle-close default when `TranslationRuntimeConfig.idleCloseMs` is unset; 0 disables. */
 	readonly defaultIdleCloseMs: number;
+	/**
+	 * Pacer lead when `TranslationRuntimeConfig.paceLeadMs` is unset: how far ahead of playout translated
+	 * audio may reach the bridge. xAI hands over a phrase seconds ahead of real time (measured up to 4.4 s),
+	 * so its lead is short and the pacer does the work. OpenAI delivers about 400 ms chunks at about real
+	 * time, never more than about 0.5 s ahead (measured), so its lead is above that and its audio passes
+	 * straight through, as before the pacer: the listener's jitter buffer then sees the chunks and adapts
+	 * to them, which hides a chunk that is a little late; smoothed to a short lead, the same lateness was
+	 * heard as a break. The pacer still caps a burst the provider has not been seen to send.
+	 */
+	readonly defaultPaceLeadMs: number;
 	/** Whether the session takes a TTS voice, so per-source voices (./voices.ts) apply. */
 	readonly takesVoice: boolean;
 	/**
@@ -226,6 +240,7 @@ export function getTranslationProvider(id: TranslationProviderId, config: Transl
 			handshake: 'session',
 			serverTranscriptFinals: true,
 			defaultIdleCloseMs: XAI_DEFAULT_IDLE_CLOSE_MS,
+			defaultPaceLeadMs: DEFAULT_PACE_LEAD_MS,
 			takesVoice: true,
 			buildSessionUpdate: (targetLanguage, voice) => {
 				// The direction's own voice, else the configured one unless xAI has refused it, else none.
@@ -259,6 +274,7 @@ export function getTranslationProvider(id: TranslationProviderId, config: Transl
 		handshake: 'open',
 		serverTranscriptFinals: false,
 		defaultIdleCloseMs: 0,
+		defaultPaceLeadMs: OPENAI_DEFAULT_PACE_LEAD_MS,
 		takesVoice: false,
 		// Canonical session schema per openai/openai-cookbook examples/voice_solutions/realtime_translation_guide/:
 		// the target language under audio.output.language as a 2-letter ISO code. The endpoint rejects
