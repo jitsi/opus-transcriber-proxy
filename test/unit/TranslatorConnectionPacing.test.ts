@@ -419,7 +419,7 @@ describe('TranslatorConnection pacing', () => {
 			expect(media).toHaveLength(145);
 		});
 
-		it('paces a stream from the first time it runs over a second ahead, and for the rest of the connection', async () => {
+		it('paces a stream once it runs over a second ahead, and keeps pacing it between its bursts', async () => {
 			const { ws, media, runtime } = await connect('unset');
 			for (let i = 0; i < 250; i++) ws.fireMessage(audioDelta()); // a 5 s phrase in one burst
 			expect(media).toHaveLength(50); // the first second had gone out before the stream showed what it is
@@ -435,8 +435,32 @@ describe('TranslatorConnection pacing', () => {
 
 			await vi.advanceTimersByTimeAsync(10_000);
 			expect(media).toHaveLength(250);
-			for (let i = 0; i < 20; i++) ws.fireMessage(audioDelta()); // the next phrase
+			for (let i = 0; i < 100; i++) ws.fireMessage(audioDelta()); // the next phrase, 2 s
 			expect(media).toHaveLength(260); // ten frames, the pacing lead: the stream stays paced
+
+			// That burst renewed the hold: 30 s after the first one, the stream is still paced.
+			await vi.advanceTimersByTimeAsync(25_000);
+			expect(media).toHaveLength(350);
+			for (let i = 0; i < 100; i++) ws.fireMessage(audioDelta());
+			expect(media).toHaveLength(360);
+		});
+
+		it('passes a stream through again once it has kept to real time for the hold', async () => {
+			const { ws, media, runtime } = await connect('unset');
+			for (let i = 0; i < 100; i++) ws.fireMessage(audioDelta()); // a 2 s backlog at once, as after a stall
+			expect(media).toHaveLength(50);
+			await vi.advanceTimersByTimeAsync(5000);
+			expect(media).toHaveLength(100);
+
+			// 400 ms chunks at real time: paced while the hold lasts...
+			for (let i = 0; i < 20; i++) ws.fireMessage(audioDelta());
+			expect(media).toHaveLength(110);
+			await vi.advanceTimersByTimeAsync(30_000);
+			expect(media).toHaveLength(120);
+			// ...and forwarded whole after it.
+			for (let i = 0; i < 20; i++) ws.fireMessage(audioDelta());
+			expect(media).toHaveLength(140);
+			expect(runtime.logger.debug).toHaveBeenCalledWith(expect.stringMatching(/has kept to real time: passing it through again/));
 		});
 
 		it('keeps a configured lead whatever the stream does', async () => {

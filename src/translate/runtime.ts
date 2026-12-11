@@ -137,7 +137,7 @@ export interface TranslationRuntimeConfig {
 	 * `MediaPacer` and releases one per 20 ms, at most this far ahead of the playout clock. Unset: the
 	 * connection goes by the stream. Audio up to `PACE_PASS_THROUGH_MS` ahead of real time is forwarded as
 	 * it arrives (OpenAI's chunks, which a short lead smooths into audible breaks), and a stream that runs
-	 * further ahead is paced at `DEFAULT_PACE_LEAD_MS` from then on.
+	 * further ahead is paced at `DEFAULT_PACE_LEAD_MS` until it has kept to real time for `PACE_HOLD_MS`.
 	 * `0` disables pacing (frames are forwarded as they arrive, the pre-pacer behaviour); a value from 1 to 19
 	 * is raised to one frame (20 ms), since no frame could fit a smaller lead. The talk boundaries are
 	 * unaffected either way, since they were already measured against the projected playout.

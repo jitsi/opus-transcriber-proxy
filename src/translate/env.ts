@@ -42,6 +42,12 @@ export const DEFAULT_PACE_LEAD_MS = 200;
  * seen ahead (OpenAI: 400 ms chunks, at most about 0.5 s ahead), and well inside a client's jitter buffer (4 s).
  */
 export const PACE_PASS_THROUGH_MS = 1000;
+/**
+ * How long (ms) a translation direction stays paced after its audio last ran over `PACE_PASS_THROUGH_MS` ahead.
+ * Long enough that a provider which bursts every phrase stays paced between phrases; short enough that one
+ * backlog delivered at once after a stall does not leave a real-time stream paced for the rest of a meeting.
+ */
+export const PACE_HOLD_MS = 30_000;
 /** Below one 20 ms frame no frame could ever fit the lead; `MediaPacer` raises such a lead to one frame. */
 const MIN_PACE_LEAD_MS = 20;
 /** A lead this large exceeds the jitter buffer the pacer exists to protect (about 4 s); accepted, but warned. */

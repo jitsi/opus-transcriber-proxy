@@ -204,6 +204,15 @@ export class MediaPacer<F> {
 		return frames;
 	}
 
+	/**
+	 * How far ahead of real time (ms) the media handed to the pacer runs: what was released and has not yet
+	 * played out, plus what is still queued. What the source's delivery looks like, whatever the lead.
+	 */
+	get aheadMs(): number {
+		const inFlight = this.playoutEndWall === undefined ? 0 : Math.max(0, this.playoutEndWall - this.now());
+		return inFlight + this.frameCount * this.frameDurationMs;
+	}
+
 	/** The number of frames currently queued (not yet released). */
 	get queuedFrames(): number {
 		return this.frameCount;

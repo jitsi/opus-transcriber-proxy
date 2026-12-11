@@ -341,6 +341,17 @@ describe('MediaPacer', () => {
 		expect(pacer.queuedFrames).toBe(0);
 	});
 
+	it('aheadMs is the media released and not yet played out plus what is queued', () => {
+		const { pacer, advance, advanceFrames } = manualPacer(200);
+		expect(pacer.aheadMs).toBe(0);
+		for (let i = 0; i < 30; i++) pacer.push(frame(i)); // 600 ms at once: 200 released, 400 queued
+		expect(pacer.aheadMs).toBe(600);
+		advance(100);
+		expect(pacer.aheadMs).toBe(500);
+		advanceFrames(100);
+		expect(pacer.aheadMs).toBe(0);
+	});
+
 	describe('setLeadMs', () => {
 		it('a shorter lead releases nothing more until playout has come within it', () => {
 			const { pacer, released, advance } = manualPacer(1000);
