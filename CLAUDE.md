@@ -107,7 +107,7 @@ Three WebSocket endpoints share one server (Node container) and, in the Cloudfla
 Bridge WebSocket
   /transcribe → TranscriberProxy → OutgoingConnection per participant → AudioDecoder → TranscriptionBackend → provider
                                   └→ textTranslate/ (finals → `translation` events, when ENABLE_TEXT_TRANSLATION)
-  /translate  → TranslatorProxy → TranslatorConnection per (source, language) → OpenAI/xAI realtime → OpusEncoder → bridge
+  /translate  → TranslatorProxy → TranslatorConnection per (source, language) → OpenAI/xAI/Gemini realtime → OpusEncoder → bridge
   /agent      → AgentProxy → customer voice-agent WebSocket (dial config from the provisioning API) → MediaPacer → bridge
 ```
 
@@ -153,7 +153,7 @@ src/
 ├── monitor.ts                 # Synthetic health-check entrypoint (see docs/claude/observability.md)
 ├── transcriberproxy.ts        # Main proxy orchestration
 ├── translatorproxy.ts         # /translate orchestration (runtime-agnostic core)
-├── TranslatorConnection.ts    # One per (source, language) OpenAI realtime session
+├── TranslatorConnection.ts    # One per (source, language) provider realtime session; acts on provider-neutral events
 ├── RtpTimestamper.ts          # Per-source RTP chunk/timestamp bookkeeping
 ├── MediaPacer.ts              # Releases synthetic audio at real time + a lead (translate return path and /agent)
 ├── agentproxy.ts              # /agent: relays a conference's audio to a customer voice agent and back
@@ -171,7 +171,8 @@ src/
 ├── buildInfo.ts               # GIT_HASH baked in at bundle time
 ├── translate/
 │   ├── runtime.ts             # TranslationRuntime injection boundary (worker-safe)
-│   ├── provider.ts            # The openai / xai speech-to-speech provider specs + resolution (worker-safe)
+│   ├── provider.ts            # The openai / xai / gemini speech-to-speech provider specs, wire events + resolution (worker-safe)
+│   ├── geminiProvider.ts      # gemini-4-live-translate wire protocol: setup, audio, message parsing, languages (worker-safe)
 │   ├── nodeRuntime.ts         # Node adapter: config/Winston/OTLP/global WebSocket
 │   ├── messages.ts            # Shared /translate wire-message builders (worker-safe)
 │   ├── base64.ts              # Runtime-neutral base64 (native/injected fast paths)

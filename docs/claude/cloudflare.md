@@ -139,7 +139,7 @@ several backends means adding a slot and applying it where its requests are rout
 | Slot | KV key | Parameter | Targets | Where applied |
 |---|---|---|---|---|
 | `transcribe` | `transcribe:provider-override` | `provider` (also pinned by `xai_stt_endpoint`) | `openai`, `deepgram`, `gemini`, `xai` | `/transcribe` upgrades, before the container is selected |
-| `translate` | `translate:provider-override` | `provider` | `openai`, `xai` | `/translate` upgrades, before `handleTranslate` |
+| `translate` | `translate:provider-override` | `provider` | `openai`, `xai`, `gemini` | `/translate` upgrades, before `handleTranslate` |
 | `text-translation` | `text-translation:provider-override` | `text_translation_provider` | `openai`, `xai`, `gemini`, `google` | `/transcribe` upgrades, only when `ENABLE_TEXT_TRANSLATION=true` (the container ignores the parameter otherwise, so the read would be wasted) |
 
 `/agent` has no slot: its one endpoint is the customer's, chosen per agent. `openai_custom`,
@@ -159,7 +159,7 @@ export CLOUDFLARE_ACCOUNT_ID=<account id for this environment>
 wrangler kv key put transcribe:provider-override \
   "{\"provider\":\"deepgram\",\"until\":$(( $(date +%s) * 1000 + 7200000 )),\"reason\":\"xAI 503s\"}" \
   --namespace-id=<id> --ttl 7200 --remote
-# Speech-to-speech: the same, under translate:provider-override with provider openai or xai.
+# Speech-to-speech: the same, under translate:provider-override with provider openai, xai or gemini.
 # Text translation: under text-translation:provider-override.
 ```
 
@@ -236,7 +236,8 @@ in parallel (`applyProviderOverrides`).
   arm. The `translate` slot has no such lag: the Worker serves `/translate` itself, so the env it
   checks is the env the session runs with.
 - The `translate` slot's credential check uses the same fallbacks as the runtime
-  (`OPENAI_TRANSLATION_API_KEY` ?? `OPENAI_API_KEY`, `XAI_TRANSLATION_API_KEY` ?? `XAI_API_KEY`), and
+  (`OPENAI_TRANSLATION_API_KEY` ?? `OPENAI_API_KEY`, `XAI_TRANSLATION_API_KEY` ?? `XAI_API_KEY`,
+  `GEMINI_TRANSLATION_API_KEY` ?? `GEMINI_API_KEY`), and
   the `text-translation` slot's the container's (`TEXT_TRANSLATION_<P>_API_KEY` ?? the provider's
   transcription key; `google` takes its API key or credentials JSON and has no fallback).
 
@@ -315,7 +316,7 @@ override deleted during an outage stays in effect until the first good read drop
 
 **When an override takes effect** depends on who reads the variable:
 - **The Worker** (`ROUTING_MODE`, `CONTAINER_POOL_SIZE`, `USE_DISPATCHER`, `ENABLE_TRANSLATE`) and
-  **the Worker-hosted `/translate`** (`OPENAI_TRANSLATION_MODEL`, `XAI_TRANSLATION_*`,
+  **the Worker-hosted `/translate`** (`OPENAI_TRANSLATION_MODEL`, `XAI_TRANSLATION_*`, `GEMINI_TRANSLATION_*`,
   `TRANSLATION_*`, `DEBUG`): the next request, after the edge cache.
 - **The container** (most variables): its **next start**. A container reads its env once, so a
   running one keeps what it started with. With `ROUTING_MODE=session` that is the next conference;

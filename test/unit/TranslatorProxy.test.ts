@@ -420,6 +420,19 @@ describe('TranslatorProxy (sources model)', () => {
 		expect(transcripts[0]).toMatchObject({ transcript: 'hola', targetLanguage: 'en', tag: '523834112-a0' });
 	});
 
+	it('reports transcripts in the language as requested, not as the provider code', () => {
+		const proxy = new TranslatorProxy(mockWebSocket, {}, mockRuntime);
+		mockWebSocket.emit('message', { data: sourcesMessage(['523834112-a0'], ['523834112-a0.ES']) });
+		expect(MockedConnection).toHaveBeenCalledWith('523834112-a0', { targetLanguage: 'es', provider: 'openai' }, mockRuntime);
+		const conn = MockedConnection.mock.instances[0] as any;
+
+		const transcripts: any[] = [];
+		proxy.on('transcription', (data) => transcripts.push(data));
+		conn.onTranscription('hola', 'es', false);
+
+		expect(transcripts[0]).toMatchObject({ transcript: 'hola', targetLanguage: 'ES', tag: '523834112-a0' });
+	});
+
 	it('dev path: start-translation + media lazily creates a connection tagged {src}.{lang}', () => {
 		const proxy = new TranslatorProxy(mockWebSocket, {}, mockRuntime);
 		mockWebSocket.emit('message', { data: JSON.stringify({ event: 'start-translation', translation: { language: 'en' } }) });

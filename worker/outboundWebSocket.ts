@@ -18,6 +18,7 @@
 // connection is a fetch() with an Upgrade header. Wrapped behind IWebSocket so the translation core
 // stays runtime-agnostic. Kept in its own module (no .wasm imports) so it can be unit-tested.
 
+import { boundErrorText } from '../src/errorFrame';
 import type { IWebSocket, OutboundWebSocketOptions } from '../src/translate/runtime';
 
 type Listener = (event: any) => void;
@@ -39,9 +40,12 @@ export class WorkerOutboundWebSocket implements IWebSocket {
 	private async connect(url: string, options?: OutboundWebSocketOptions): Promise<void> {
 		try {
 			const headers = new Headers({ Upgrade: 'websocket' });
-			// Worker authenticates via the Authorization header (not the subprotocol) — sending both
-			// makes OpenAI reject the connection.
-			if (options?.bearerToken) {
+			// Worker authenticates via a header (not the subprotocol) — sending both makes OpenAI reject the
+			// connection. A provider key that is not a bearer token (Gemini) goes in its own header, which
+			// keeps it out of the subrequest URL.
+			if (options?.apiKey) {
+				headers.set(options.apiKey.header, options.apiKey.value);
+			} else if (options?.bearerToken) {
 				headers.set('Authorization', `Bearer ${options.bearerToken}`);
 			}
 			if (options?.protocols && options.protocols.length > 0) {
@@ -52,7 +56,14 @@ export class WorkerOutboundWebSocket implements IWebSocket {
 			const resp = await fetch(fetchUrl, { headers });
 			const ws = resp.webSocket;
 			if (!ws) {
-				throw new Error(`outbound WebSocket upgrade failed (HTTP ${resp.status})`);
+				// The body names the cause (a bad key or model); bounded, and never the request.
+				let body = '';
+				try {
+					body = await resp.text();
+				} catch {
+					// No readable body: the status alone is reported.
+				}
+				throw new Error(`outbound WebSocket upgrade failed (HTTP ${resp.status})${body ? `: ${boundErrorText(body)}` : ''}`);
 			}
 			ws.accept();
 			this.ws = ws;

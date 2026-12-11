@@ -301,7 +301,7 @@ describe('TranslatorConnection on xAI', () => {
 		expect(closed).toEqual(['remote']);
 	});
 
-	it('reports the session usable once, after 2 s of audio', async () => {
+	it('reports the session usable once, after 2 s of audio and the first translated audio', async () => {
 		const { conn, ws } = await open();
 		const usable = vi.fn();
 		conn.onSessionUsable = usable;
@@ -309,8 +309,24 @@ describe('TranslatorConnection on xAI', () => {
 		ws.fireMessage(sessionCreated());
 		ws.fireMessage(sessionUpdated());
 		for (let i = 1; i <= 99; i++) conn.handleMediaEvent(mediaEvent('55555555-a0', i));
+		ws.fireMessage(audioDelta());
 		expect(usable).not.toHaveBeenCalled();
 		for (let i = 100; i <= 150; i++) conn.handleMediaEvent(mediaEvent('55555555-a0', i));
+		expect(usable).toHaveBeenCalledTimes(1);
+		ws.fireMessage(audioDelta());
+		expect(usable).toHaveBeenCalledTimes(1);
+	});
+
+	it('does not report a session usable that took audio and answered none', async () => {
+		const { conn, ws } = await open();
+		const usable = vi.fn();
+		conn.onSessionUsable = usable;
+		ws.fireOpen();
+		ws.fireMessage(sessionCreated());
+		ws.fireMessage(sessionUpdated());
+		for (let i = 1; i <= 150; i++) conn.handleMediaEvent(mediaEvent('55555555-a0', i));
+		expect(usable).not.toHaveBeenCalled();
+		ws.fireMessage(audioDelta());
 		expect(usable).toHaveBeenCalledTimes(1);
 	});
 

@@ -88,4 +88,8 @@ describe('describeParseFailure', () => {
 		expect(describeParseFailure(error, 'she said it was fine')).toBe('SyntaxError, frame of 20 characters');
 		expect(describeParseFailure(error)).toBe('SyntaxError');
 	});
+
+	it('names the type of a frame that is neither text nor binary', () => {
+		expect(describeParseFailure(new SyntaxError('x'), new Blob(['{}']))).toBe('SyntaxError, frame of type [object Blob]');
+	});
 });

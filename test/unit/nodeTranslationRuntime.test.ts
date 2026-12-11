@@ -23,7 +23,10 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 describe('createNodeTranslationRuntime', () => {
 	beforeEach(() => vi.resetModules());
-	afterEach(() => vi.unstubAllEnvs());
+	afterEach(() => {
+		vi.unstubAllEnvs();
+		vi.unstubAllGlobals();
+	});
 
 	it('parses XAI_TRANSLATION_VOICES into the runtime config, deduplicated', async () => {
 		vi.stubEnv('XAI_API_KEY', 'k');
@@ -50,5 +53,47 @@ describe('createNodeTranslationRuntime', () => {
 		vi.stubEnv('TRANSLATION_PACE_LEAD_MS', '600');
 		const { createNodeTranslationRuntime } = await import('../../src/translate/nodeRuntime');
 		expect(createNodeTranslationRuntime().config.paceLeadMs).toBe(600);
+	});
+
+	it('reads the Gemini settings, the key falling back to GEMINI_API_KEY', async () => {
+		vi.stubEnv('GEMINI_API_KEY', 'g-key');
+		vi.stubEnv('GEMINI_TRANSLATION_API_KEY', '');
+		vi.stubEnv('GEMINI_TRANSLATION_MODEL', 'gemini-x');
+		vi.stubEnv('GEMINI_TRANSLATION_VOICE', 'Kore');
+		vi.stubEnv('GEMINI_TRANSLATION_ECHO_TARGET_LANGUAGE', 'true');
+		const { createNodeTranslationRuntime } = await import('../../src/translate/nodeRuntime');
+		expect(createNodeTranslationRuntime().config).toMatchObject({
+			geminiApiKey: 'g-key',
+			geminiTranslationModel: 'gemini-x',
+			geminiVoice: 'Kore',
+			geminiEchoTargetLanguage: true,
+		});
+	});
+
+	it('sends a provider API key in its header, not in the URL, and reads binary frames as ArrayBuffer', async () => {
+		const opened: Array<{ url: string; init: unknown; socket: { binaryType?: string } }> = [];
+		vi.stubGlobal(
+			'WebSocket',
+			class {
+				binaryType = 'blob';
+				constructor(url: string, init: unknown) {
+					opened.push({ url, init, socket: this });
+				}
+			},
+		);
+		const { createNodeTranslationRuntime } = await import('../../src/translate/nodeRuntime');
+		const runtime = createNodeTranslationRuntime();
+		runtime.createOutboundWebSocket('wss://example.com/ws/Service.Bidi', {
+			protocols: [],
+			bearerToken: 'ignored',
+			apiKey: { header: 'x-goog-api-key', value: 'g-key' },
+		});
+		expect(opened[0].url).toBe('wss://example.com/ws/Service.Bidi');
+		expect(opened[0].init).toEqual({ protocols: [], headers: { 'x-goog-api-key': 'g-key' } });
+		expect(opened[0].socket.binaryType).toBe('arraybuffer');
+
+		runtime.createOutboundWebSocket('wss://api.x.ai/rt', { protocols: [], bearerToken: 'x', authSubprotocolPrefix: 'xai-insecure-api-key.' });
+		expect(opened[1].url).toBe('wss://api.x.ai/rt');
+		expect(opened[1].init).toEqual(['xai-insecure-api-key.x']);
 	});
 });

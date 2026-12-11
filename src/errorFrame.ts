@@ -50,7 +50,9 @@ export function describeParseFailure(error: unknown, raw?: unknown): string {
 	} else if (raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) {
 		length = raw.byteLength;
 	}
-	return length === undefined ? name : `${name}, frame of ${length} characters`;
+	if (length !== undefined) return `${name}, frame of ${length} characters`;
+	// Neither text nor binary (a Blob, where a runtime did not set binaryType): name its type.
+	return raw === undefined ? name : `${name}, frame of type ${Object.prototype.toString.call(raw)}`;
 }
 
 /**

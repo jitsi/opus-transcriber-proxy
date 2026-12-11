@@ -32,6 +32,7 @@ const CORE_FILES = [
 	'src/MediaPacer.ts',
 	'src/translate/runtime.ts',
 	'src/translate/provider.ts',
+	'src/translate/geminiProvider.ts',
 	'src/textTranslate/TextTranslator.ts',
 	'src/translate/emitter.ts',
 	'src/translate/base64.ts',

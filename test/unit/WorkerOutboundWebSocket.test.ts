@@ -99,6 +99,25 @@ describe('WorkerOutboundWebSocket', () => {
 		expect(headers.get('Sec-WebSocket-Protocol')).toBe('realtime');
 	});
 
+	it('sends a provider API key in its own header, not as a bearer token and not in the URL', async () => {
+		const socket = fakeUpgradeSocket();
+		mockFetchResolving(socket);
+
+		new WorkerOutboundWebSocket('wss://example.com/rt', {
+			protocols: [],
+			bearerToken: 'ignored',
+			apiKey: { header: 'x-goog-api-key', value: 'g-key' },
+		});
+		await settle();
+
+		const [url, init] = (globalThis.fetch as any).mock.calls[0];
+		expect(url).toBe('https://example.com/rt');
+		const headers = init.headers as Headers;
+		expect(headers.get('x-goog-api-key')).toBe('g-key');
+		expect(headers.get('Authorization')).toBeNull();
+		expect(headers.get('Sec-WebSocket-Protocol')).toBeNull();
+	});
+
 	it('queues sends before connect and flushes them in order on open', async () => {
 		const socket = fakeUpgradeSocket();
 		mockFetchResolving(socket);
@@ -160,6 +179,18 @@ describe('WorkerOutboundWebSocket', () => {
 		expect(closes).toHaveLength(1);
 		expect(closes[0].code).toBe(1006);
 		expect(ws.readyState).toBe(3);
+	});
+
+	it('names the start of the body of a refused upgrade in the error', async () => {
+		globalThis.fetch = vi.fn(async () => ({ status: 403, webSocket: null, text: async () => `API key not valid.${' x'.repeat(500)}` })) as any;
+
+		const ws = new WorkerOutboundWebSocket('wss://example.com/rt');
+		const errors: any[] = [];
+		ws.addEventListener('error', (e) => errors.push(e));
+
+		await settle();
+		expect(errors[0].message).toMatch(/^outbound WebSocket upgrade failed \(HTTP 403\): API key not valid\./);
+		expect(errors[0].message.length).toBeLessThan(300);
 	});
 
 	it('a synchronous fetch throw is still delivered to listeners attached after the constructor', async () => {

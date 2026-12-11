@@ -577,8 +577,8 @@ export const config = {
 		apiKey: process.env.OPENAI_TRANSLATION_API_KEY || process.env.OPENAI_API_KEY || '',
 		// Endpoint for live-translation audio-duration usage reports. Unset → reporting is a no-op.
 		usageUrl: process.env.TRANSLATION_USAGE_URL || '',
-		// Speech-to-speech provider used when a connection names none (`?provider=`): openai (default)
-		// or xai. Validated in nodeRuntime.ts. See src/translate/provider.ts for the differences.
+		// Speech-to-speech provider used when a connection names none (`?provider=`): openai (default),
+		// xai or gemini. Validated in nodeRuntime.ts. See src/translate/provider.ts for the differences.
 		provider: process.env.TRANSLATION_PROVIDER?.toLowerCase() || 'openai',
 		// xAI realtime translation. The key falls back to the transcription key, like the OpenAI one;
 		// unset → the xai provider is unavailable.
@@ -588,8 +588,17 @@ export const config = {
 		// speakers, read with its warnings in translate/nodeRuntime.ts) takes precedence; this voice is
 		// then used only once every voice of the list has been refused by xAI.
 		xaiVoice: process.env.XAI_TRANSLATION_VOICE || undefined,
+		// Gemini live translation (gemini-4-live-translate). The key falls back to the transcription key;
+		// unset → the gemini provider is unavailable. The voice is a prebuilt voice name; unset → the model
+		// copies the speaker's voice. Echo: speak speech already in the target language again (default:
+		// silence for it).
+		geminiApiKey: process.env.GEMINI_TRANSLATION_API_KEY || process.env.GEMINI_API_KEY || '',
+		geminiModel: process.env.GEMINI_TRANSLATION_MODEL || undefined,
+		geminiVoice: process.env.GEMINI_TRANSLATION_VOICE || undefined,
+		geminiEchoTargetLanguage: process.env.GEMINI_TRANSLATION_ECHO_TARGET_LANGUAGE === 'true',
 		// Close a direction with no media for this long (ms) and reopen it on the next frame. Unset →
-		// per provider: never for OpenAI, 120 s for xAI, which bills idle wall-clock time. 0 disables.
+		// per provider: never for OpenAI, 120 s for xAI, which bills idle wall-clock time, 100 s for
+		// Gemini, whose docs say it drops a session after 120 s without a client message. 0 disables.
 		idleCloseMs: parseIntOrUndefined(process.env.TRANSLATION_IDLE_CLOSE_MS),
 	},
 

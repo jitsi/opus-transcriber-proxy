@@ -27,6 +27,7 @@ import type { Env } from './env';
 import { TranslatorProxy } from '../src/translatorproxy';
 import { normalizeTargetLanguage } from '../src/TranslatorConnection';
 import { resolveTranslationProvider } from '../src/translate/provider';
+import { GEMINI_TARGET_LANGUAGES } from '../src/translate/geminiProvider';
 import type { IWebSocket } from '../src/translate/runtime';
 import {
 	buildTranslationMediaMessage,
@@ -93,7 +94,9 @@ export function handleTranslate(
 				.map((l) => normalizeTargetLanguage(l, provider));
 		} catch (err) {
 			const msg = err instanceof Error ? err.message : String(err);
-			return new Response(msg, { status: 400 });
+			// The error names no codes for Gemini (79 of them, too long for a log line); the 400 lists them.
+			const listed = provider === 'gemini' ? `. Supported: ${GEMINI_TARGET_LANGUAGES.join(', ')}` : '';
+			return new Response(`${msg}${listed}`, { status: 400 });
 		}
 	}
 

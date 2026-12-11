@@ -88,6 +88,10 @@ export function createNodeTranslationRuntime(): TranslationRuntime {
 			xaiTranslationUrl: config.translation.xaiUrl,
 			xaiVoice: config.translation.xaiVoice,
 			xaiVoices,
+			geminiApiKey: config.translation.geminiApiKey,
+			geminiTranslationModel: config.translation.geminiModel,
+			geminiVoice: config.translation.geminiVoice,
+			geminiEchoTargetLanguage: config.translation.geminiEchoTargetLanguage,
 			idleCloseMs: config.translation.idleCloseMs,
 			emitTranscripts: config.translation.transcripts,
 			debug: config.debug,
@@ -115,12 +119,24 @@ export function createNodeTranslationRuntime(): TranslationRuntime {
 			};
 		},
 		createOutboundWebSocket(url: string, options?: OutboundWebSocketOptions): IWebSocket {
-			// Node authenticates via the provider's auth subprotocol (the global WebSocket can't set headers).
+			// A bearer token goes in the provider's auth subprotocol. A key that is not a bearer token (Gemini)
+			// goes in its header: Node's WebSocket (undici) takes `headers` in its init object, which the DOM
+			// type does not declare.
 			const protocols = [...(options?.protocols ?? [])];
-			if (options?.bearerToken) {
-				protocols.push(`${options.authSubprotocolPrefix ?? 'openai-insecure-api-key.'}${options.bearerToken}`);
+			let ws: WebSocket;
+			if (options?.apiKey) {
+				const init = { protocols, headers: { [options.apiKey.header]: options.apiKey.value } };
+				ws = new WebSocket(url, init as unknown as string[]);
+			} else {
+				if (options?.bearerToken) {
+					protocols.push(`${options.authSubprotocolPrefix ?? 'openai-insecure-api-key.'}${options.bearerToken}`);
+				}
+				ws = new WebSocket(url, protocols);
 			}
-			return new WebSocket(url, protocols) as unknown as IWebSocket;
+			// Gemini sends its JSON in binary frames; an ArrayBuffer decodes synchronously, a Blob (the default)
+			// would not, and the order of the messages matters. Text frames (OpenAI, xAI) are not affected.
+			ws.binaryType = 'arraybuffer';
+			return ws as unknown as IWebSocket;
 		},
 		createOpusDecoder(options) {
 			return new OpusDecoder<24000>(options);
