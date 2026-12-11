@@ -866,6 +866,16 @@ describe('HTTP request handler', () => {
 			});
 		});
 
+		it('sends no code with a state other than failed', async () => {
+			await upgradeAgent('wss://agent.example/ws', async () => {
+				await vi.waitFor(() => expect(agentSessions).toHaveLength(1));
+
+				agentSessions[0].handlers.lifecycle({ state: 'ended', reason: 'agent ended', code: 'protocol_violation' });
+
+				await vi.waitFor(() => expect(statusReports).toEqual([['room@muc', 'agent-1', 'ended', 'agent ended']]));
+			});
+		});
+
 		it('reports a dial config it cannot act on as invalid_config', async () => {
 			await upgradeAgent('ws://agent.example/ws', async (bridgeWs) => {
 				await vi.waitFor(() => expect(bridgeWs.close).toHaveBeenCalled());
