@@ -85,7 +85,7 @@ const MAX_QUEUED_AGENT_FRAMES = 3000; // 60 s of agent audio waiting in the pace
 interface AgentReturnFrame {
 	payload: Uint8Array;
 	audioLevel?: number;
-	/** Nothing was dropped between the previous queued frame and this one: it continues the same speech. */
+	/** The agent's speech was not broken off between the previous queued frame and this one (see `dropSinceVoice`). */
 	continuesSpeech: boolean;
 }
 /** WebSocket close code towards the agent when it broke the media contract. */
@@ -240,6 +240,11 @@ export class AgentProxy extends Emitter {
 	 * and not as marked silence.
 	 */
 	private dropSinceVoice = true;
+	/** A frame was dropped at its release (no tag yet): the next one released does not continue the last sent. */
+	private droppedAtRelease = false;
+	/** Frames stamped as late and not as a pause (`RtpFrameTiming.lateMs`), and their total lateness; logged at close. */
+	private lateFrames = 0;
+	private lateFramesMs = 0;
 	private readonly pacer: MediaPacer<AgentReturnFrame>;
 
 	/** Monotonic mediajson wire-envelope sequence for bridge-bound messages. */
@@ -338,6 +343,14 @@ export class AgentProxy extends Emitter {
 		this.isClosed = true;
 		this.endTalk();
 		this.pacer.close();
+		if (this.lateFrames > 0) {
+			// Waits of up to half a second inside a talk, with no silence sent: an agent that streams speech a
+			// little behind real time, or one that stops sending for short pauses where the contract asks for
+			// digital silence. Each moves the listener's playout later by its length.
+			this.runtime.logger.info(
+				`agent: ${this.lateFrames} frame(s) of agent audio came late within a talk, ${this.lateFramesMs} ms in total, and were stamped as contiguous`,
+			);
+		}
 		if (this.mixer) {
 			this.mixer.close();
 			const stats = this.mixer.stats;
@@ -1072,10 +1085,18 @@ export class AgentProxy extends Emitter {
 	private sendAgentFrame(payload: Uint8Array, continuesSpeech: boolean, audioLevel?: number): void {
 		const tag = this.agentTag;
 		if (tag === undefined) {
+			// Frames already queued behind this one were marked at their push, so the release notes the drop too.
 			this.dropSinceVoice = true;
+			this.droppedAtRelease = true;
 			return;
 		}
-		const { timestamp, sequenceNumber: rtpSequenceNumber, bufferAheadMs } = this.rtpTimestamper.nextFrameTimestamp(continuesSpeech);
+		const continues = continuesSpeech && !this.droppedAtRelease;
+		this.droppedAtRelease = false;
+		const { timestamp, sequenceNumber: rtpSequenceNumber, bufferAheadMs, lateMs } = this.rtpTimestamper.nextFrameTimestamp(continues);
+		if (lateMs > 0) {
+			this.lateFrames++;
+			this.lateFramesMs += lateMs;
+		}
 
 		if (!this.talkActive) {
 			this.talkActive = true;

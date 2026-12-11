@@ -32,8 +32,8 @@ export function parseIntOrUndefined(value: string | undefined): number | undefin
 }
 
 /**
- * The lead (ms) of a pacer that is pacing: the agent's default, and what a translation direction paces at once
- * its provider has been seen to run ahead of real time. See `TranslationRuntimeConfig.paceLeadMs`.
+ * The lead (ms) of a pacer that is pacing: the agent's default, and what a translation direction paces at while
+ * its stream runs, or within the last `PACE_HOLD_MS` ran, over `PACE_PASS_THROUGH_MS` ahead of real time. See `TranslationRuntimeConfig.paceLeadMs`.
  */
 export const DEFAULT_PACE_LEAD_MS = 200;
 /**
