@@ -201,7 +201,8 @@ export const config = {
 			.split(',')
 			.map((s) => s.trim())
 			.filter(Boolean),
-		// Terms to bias the recognition to, comma-separated (the API takes up to 1000).
+		// Terms to bias the recognition to, comma-separated, so a term cannot contain a comma. The API
+		// takes up to 1000; the backend sends the first 1000.
 		customVocabulary: (process.env.GEMINI_CUSTOM_VOCABULARY || '')
 			.split(',')
 			.map((s) => s.trim())

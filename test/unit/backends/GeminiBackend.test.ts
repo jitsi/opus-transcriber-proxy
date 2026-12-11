@@ -152,6 +152,30 @@ describe('GeminiBackend', () => {
 			b.close();
 		});
 
+		it('sends at most 1000 custom vocabulary terms', async () => {
+			config.gemini.customVocabulary = Array.from({ length: 1001 }, (_, i) => `term${i}`);
+			const backend = new GeminiBackend('test-tag', { id: 'p' });
+			void backend.connect({});
+			mockWsManager.mockWs.simulateOpen();
+			const vocabulary = sent(mockWsManager.mockWs)[0].setup.inputAudioTranscription.customVocabulary;
+			expect(vocabulary).toHaveLength(1000);
+			expect(vocabulary.at(-1)).toBe('term999');
+			expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('1001 terms'));
+			backend.close();
+		});
+
+		it('encodes the API key in the URL', async () => {
+			config.gemini.apiKey = 'a#b&c';
+			try {
+				const backend = new GeminiBackend('test-tag', { id: 'p' });
+				void backend.connect({});
+				expect(mockWsManager.mockWs.url).toMatch(/\?key=a%23b%26c$/);
+				backend.close();
+			} finally {
+				config.gemini.apiKey = 'test-gemini-key';
+			}
+		});
+
 		it('keeps the API key out of the logs', async () => {
 			await connected();
 			const logged = [logger.debug, logger.info, logger.warn, logger.error].flatMap((fn) => vi.mocked(fn).mock.calls.flat().map(String));

@@ -47,6 +47,8 @@ const GEMINI_WS_BASE =
 /** The Live API takes 16 kHz (or 8 kHz) 16-bit mono PCM. */
 const GEMINI_SAMPLE_RATE = 16000;
 
+/** The most terms that `inputAudioTranscription.customVocabulary` takes. */
+const MAX_CUSTOM_VOCABULARY = 1000;
 /** How long a new connection may take to confirm its setup. */
 const SETUP_TIMEOUT_MS = 10_000;
 /** After a hard rotation deadline, rotate even in the middle of an utterance. */
@@ -180,7 +182,7 @@ export class GeminiBackend implements TranscriptionBackend {
 		let ws: WebSocket;
 		try {
 			// Google's own SDK sends the key in the query string too; logs get only the endpoint.
-			ws = new WebSocket(`${GEMINI_WS_BASE}?key=${config.gemini.apiKey}`);
+			ws = new WebSocket(`${GEMINI_WS_BASE}?key=${encodeURIComponent(config.gemini.apiKey)}`);
 		} catch (error) {
 			logger.error(`Failed to create Gemini WebSocket connection for tag ${this.tag}:`, error);
 			this.metric('connection_failed');
@@ -300,8 +302,12 @@ export class GeminiBackend implements TranscriptionBackend {
 		if (languageCodes.length > 0) {
 			transcription.languageCodes = languageCodes;
 		}
-		if (config.gemini.customVocabulary && config.gemini.customVocabulary.length > 0) {
-			transcription.customVocabulary = config.gemini.customVocabulary;
+		const vocabulary = config.gemini.customVocabulary ?? [];
+		if (vocabulary.length > MAX_CUSTOM_VOCABULARY) {
+			logger.warn(`GEMINI_CUSTOM_VOCABULARY has ${vocabulary.length} terms; the API takes ${MAX_CUSTOM_VOCABULARY}, the rest are not sent`);
+		}
+		if (vocabulary.length > 0) {
+			transcription.customVocabulary = vocabulary.slice(0, MAX_CUSTOM_VOCABULARY);
 		}
 		const setup = {
 			setup: {
