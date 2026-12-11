@@ -85,6 +85,8 @@ const MAX_QUEUED_AGENT_FRAMES = 3000; // 60 s of agent audio waiting in the pace
 interface AgentReturnFrame {
 	payload: Uint8Array;
 	audioLevel?: number;
+	/** Nothing was dropped between the previous queued frame and this one: it continues the same speech. */
+	continuesSpeech: boolean;
 }
 /** WebSocket close code towards the agent when it broke the media contract. */
 const CLOSE_CODE_POLICY_VIOLATION = 1008;
@@ -226,6 +228,14 @@ export class AgentProxy extends Emitter {
 	private pendingReturnPcm: Uint8Array = new Uint8Array(0);
 
 	private readonly rtpTimestamper = new RtpTimestamper();
+	/**
+	 * Whether anything was left out of the agent's audio since the last queued frame (a silence frame, a
+	 * barge-in, a frame dropped at the queue's cap), or none has been queued yet. A frame with this unset
+	 * continues the previous one's speech, so the timestamper takes a late arrival as late and not as a
+	 * pause (`RtpTimestamper.nextFrameTimestamp`): an agent that streams speech in chunks at about real time
+	 * is otherwise heard with a hole wherever a chunk was over 100 ms late.
+	 */
+	private dropSinceVoice = true;
 	private readonly pacer: MediaPacer<AgentReturnFrame>;
 
 	/** Monotonic mediajson wire-envelope sequence for bridge-bound messages. */
@@ -256,7 +266,7 @@ export class AgentProxy extends Emitter {
 		this.mediaFormat = this.opus ? AGENT_OPUS_MEDIA_FORMAT : AGENT_MEDIA_FORMAT;
 		this.pacer = new MediaPacer<AgentReturnFrame>({
 			leadMs: options.paceLeadMs,
-			onFrame: ({ payload, audioLevel }) => this.sendAgentFrame(payload, audioLevel),
+			onFrame: ({ payload, audioLevel, continuesSpeech }) => this.sendAgentFrame(payload, continuesSpeech, audioLevel),
 		});
 		this.pacer.onMark = (name) => this.sendToEndpoint({ event: 'mark', mark: { name } });
 		this.pacer.onError = (error) => this.runtime.logger.error('agent: failed to send a paced frame', error as Error);
@@ -835,6 +845,7 @@ export class AgentProxy extends Emitter {
 				break;
 			case 'clear': {
 				const dropped = this.pacer.clear();
+				this.dropSinceVoice = true;
 				this.runtime.logger.info(`agent: clear (barge-in), dropped ${dropped} queued frames`);
 				break;
 			}
@@ -952,7 +963,9 @@ export class AgentProxy extends Emitter {
 			for (const frame of frames) {
 				// DTX frame: silence, not voice. Don't queue it — the pacer gap plus the RtpTimestamper's
 				// gap insertion produce true silence downstream, and the talk timer ends the talk.
-				if (!frame.inDtx) {
+				if (frame.inDtx) {
+					this.dropSinceVoice = true;
+				} else {
 					this.pushAgentFrame(frame.data, frame.audioLevel);
 				}
 			}
@@ -988,6 +1001,7 @@ export class AgentProxy extends Emitter {
 	 */
 	private relayAgentOpus(packet: Uint8Array): void {
 		if (packet.length <= MAX_OPUS_DTX_PACKET_BYTES) {
+			this.dropSinceVoice = true;
 			return;
 		}
 		if (opusPacketDurationMs(packet) !== FRAME_DURATION_MS || packet.length > MAX_OPUS_PACKET_BYTES) {
@@ -1000,6 +1014,7 @@ export class AgentProxy extends Emitter {
 			return;
 		}
 		if (level !== undefined && level >= OPUS_SILENCE_LEVEL) {
+			this.dropSinceVoice = true;
 			return;
 		}
 		this.pushAgentFrame(packet, level);
@@ -1025,9 +1040,11 @@ export class AgentProxy extends Emitter {
 				this.warnedPacerFull = true;
 				this.runtime.logger.warn(`agent: more than ${MAX_QUEUED_AGENT_FRAMES} frames queued; dropping agent audio`);
 			}
+			this.dropSinceVoice = true;
 			return;
 		}
-		this.pacer.push({ payload, audioLevel });
+		this.pacer.push({ payload, audioLevel, continuesSpeech: !this.dropSinceVoice });
+		this.dropSinceVoice = false;
 	}
 
 	/** The agent broke the media contract: tell it why and end the session; a redial would only repeat it. */
@@ -1043,12 +1060,12 @@ export class AgentProxy extends Emitter {
 	}
 
 	/** Called by the pacer as each frame becomes due: stamp RTP timing and emit toward the bridge. */
-	private sendAgentFrame(payload: Uint8Array, audioLevel?: number): void {
+	private sendAgentFrame(payload: Uint8Array, continuesSpeech: boolean, audioLevel?: number): void {
 		const tag = this.agentTag;
 		if (tag === undefined) {
 			return;
 		}
-		const { timestamp, sequenceNumber: rtpSequenceNumber, bufferAheadMs } = this.rtpTimestamper.nextFrameTimestamp();
+		const { timestamp, sequenceNumber: rtpSequenceNumber, bufferAheadMs } = this.rtpTimestamper.nextFrameTimestamp(continuesSpeech);
 
 		if (!this.talkActive) {
 			this.talkActive = true;

@@ -31,7 +31,10 @@ export function parseIntOrUndefined(value: string | undefined): number | undefin
 	return Number.isNaN(parsed) ? undefined : parsed;
 }
 
-/** The default lead of the translated-audio pacer (ms), see `TranslationRuntimeConfig.paceLeadMs`. */
+/**
+ * The default lead of a pacer (ms): the agent's, and a translation provider's unless its spec says otherwise
+ * (`TranslationProviderSpec.defaultPaceLeadMs`). See `TranslationRuntimeConfig.paceLeadMs`.
+ */
 export const DEFAULT_PACE_LEAD_MS = 200;
 /** Below one 20 ms frame no frame could ever fit the lead; `MediaPacer` raises such a lead to one frame. */
 const MIN_PACE_LEAD_MS = 20;
@@ -47,15 +50,34 @@ const LARGE_PACE_LEAD_MS = 2000;
  * by the Node and Worker runtimes and by the agent config, so every lead is read the same way.
  */
 export function parsePaceLeadMs(value: string | undefined, warn: (message: string) => void, name = 'TRANSLATION_PACE_LEAD_MS'): number {
-	if (value === undefined || value === '') return DEFAULT_PACE_LEAD_MS;
+	return parsePaceLead(value, warn, name, DEFAULT_PACE_LEAD_MS, String(DEFAULT_PACE_LEAD_MS));
+}
+
+/**
+ * `TRANSLATION_PACE_LEAD_MS` for the translation runtimes: as `parsePaceLeadMs`, except that unset, and a
+ * value refused with a warning, are `undefined`, so the connection takes its provider's default lead
+ * (`TranslationProviderSpec.defaultPaceLeadMs`).
+ */
+export function parseTranslationPaceLeadMs(value: string | undefined, warn: (message: string) => void): number | undefined {
+	return parsePaceLead(value, warn, 'TRANSLATION_PACE_LEAD_MS', undefined, "the provider's default");
+}
+
+function parsePaceLead<T extends number | undefined>(
+	value: string | undefined,
+	warn: (message: string) => void,
+	name: string,
+	fallback: T,
+	fallbackText: string,
+): number | T {
+	if (value === undefined || value === '') return fallback;
 	if (!/^\s*-?\d+\s*$/.test(value)) {
-		warn(`${name}=${value} is not a whole number of milliseconds; using ${DEFAULT_PACE_LEAD_MS}`);
-		return DEFAULT_PACE_LEAD_MS;
+		warn(`${name}=${value} is not a whole number of milliseconds; using ${fallbackText}`);
+		return fallback;
 	}
 	const parsed = parseInt(value, 10);
 	if (parsed < 0) {
-		warn(`${name}=${value} is negative; using ${DEFAULT_PACE_LEAD_MS} (set 0 to disable pacing)`);
-		return DEFAULT_PACE_LEAD_MS;
+		warn(`${name}=${value} is negative; using ${fallbackText} (set 0 to disable pacing)`);
+		return fallback;
 	}
 	if (parsed > 0 && parsed < MIN_PACE_LEAD_MS) {
 		warn(`${name}=${value} is less than one ${MIN_PACE_LEAD_MS} ms frame; using ${MIN_PACE_LEAD_MS}`);

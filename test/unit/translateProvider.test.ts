@@ -70,6 +70,7 @@ describe('translation provider specs', () => {
 		expect(p.handshake).toBe('open');
 		expect(p.serverTranscriptFinals).toBe(false);
 		expect(p.defaultIdleCloseMs).toBe(0);
+		expect(p.defaultPaceLeadMs).toBe(1000);
 		expect(p.buildSessionUpdate('es')).toEqual({ type: 'session.update', session: { audio: { output: { language: 'es' } } } });
 	});
 
@@ -82,6 +83,7 @@ describe('translation provider specs', () => {
 		expect(p.handshake).toBe('session');
 		expect(p.serverTranscriptFinals).toBe(true);
 		expect(p.defaultIdleCloseMs).toBe(XAI_DEFAULT_IDLE_CLOSE_MS);
+		expect(p.defaultPaceLeadMs).toBe(200);
 		expect(p.buildSessionUpdate('nl')).toEqual({
 			type: 'session.update',
 			session: {

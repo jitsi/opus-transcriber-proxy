@@ -28,7 +28,7 @@ import { buildServerInfo } from '../serverInfo';
 import { OpusDecoder } from '../OpusDecoder/OpusDecoder';
 import { OpusEncoder } from '../OpusEncoder/OpusEncoder';
 import { provideBase64 } from './base64';
-import { parseIntOr, parsePaceLeadMs } from './env';
+import { parseIntOr, parseTranslationPaceLeadMs } from './env';
 import { parseVoiceList } from './voices';
 import type { IWebSocket, OutboundWebSocketOptions, TranslationRuntime } from './runtime';
 import { defaultTranslationProvider, resolveConfiguredTranslationProvider } from './provider';
@@ -54,7 +54,7 @@ let loggedVoiceList = false;
 let warnedPaceLead = false;
 
 export function createNodeTranslationRuntime(): TranslationRuntime {
-	const paceLeadMs = parsePaceLeadMs(process.env.TRANSLATION_PACE_LEAD_MS, (message) => {
+	const paceLeadMs = parseTranslationPaceLeadMs(process.env.TRANSLATION_PACE_LEAD_MS, (message) => {
 		if (warnedPaceLead) return;
 		warnedPaceLead = true;
 		logger.warn(message);

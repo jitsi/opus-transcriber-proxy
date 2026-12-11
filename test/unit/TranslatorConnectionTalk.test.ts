@@ -295,7 +295,12 @@ describe('TranslatorConnection talk boundaries', () => {
 		ws.fireMessage(audioDelta()); // frame 1 at ts 0
 		// A gap longer than the RtpTimestamper threshold (100 ms) but shorter than the silence timeout (300 ms): the
 		// RTP timeline jumps, but the talk stays open, so its span exceeds the 2 frames of actual audio.
-		await vi.advanceTimersByTimeAsync(150);
+		// The provider's audio holds silence there (a DTX frame, dropped), so the gap is a pause and not a late frame.
+		await vi.advanceTimersByTimeAsync(75);
+		mockInDtx = true;
+		ws.fireMessage(audioDelta());
+		mockInDtx = false;
+		await vi.advanceTimersByTimeAsync(75);
 		ws.fireMessage(audioDelta()); // frame 2 at a jumped-forward ts
 		await advancePastSilence();
 

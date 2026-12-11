@@ -31,7 +31,7 @@ import type { TranslationRuntime } from '../../src/translate/runtime';
 
 const SAMPLES_PER_FRAME = (RTP_CLOCK_RATE * FRAME_DURATION_MS) / 1000;
 const TALK_TIMEOUT_MS = 300;
-// The default lead (200 ms) is ten frames: that many are released at once, the rest one per 20 ms.
+// A 200 ms lead (the lead these tests set) is ten frames: that many are released at once, the rest one per 20 ms.
 const LEAD_MS = 200;
 const LEAD_FRAMES = LEAD_MS / FRAME_DURATION_MS;
 
@@ -126,7 +126,8 @@ describe('TranslatorConnection pacing', () => {
 	});
 
 	async function connect(
-		paceLeadMs: number | undefined = undefined,
+		// These tests state the lead they measure against; the provider's own default has its test below.
+		paceLeadMs: number | undefined = 200,
 		configOverrides: Partial<TranslationRuntime['config']> = {},
 	): Promise<{
 		conn: TranslatorConnection;
@@ -245,7 +246,7 @@ describe('TranslatorConnection pacing', () => {
 	});
 
 	it('caps the queue at 15 s of audio, dropping the oldest 3 s as one block, warning once, counting them and reporting the total at close', async () => {
-		const { runtime, sockets } = makeHarness(undefined);
+		const { runtime, sockets } = makeHarness(200);
 		const increments: Array<Record<string, unknown>> = [];
 		runtime.createMetricBatcher = () => ({ increment: (m) => increments.push(m), flush: () => {} });
 		const conn = new TranslatorConnection('55555555-a0', { targetLanguage: 'fr' }, runtime);
@@ -367,7 +368,7 @@ describe('TranslatorConnection pacing', () => {
 	it('does not close an idle direction while audio is still queued, even with the talk timer disabled', async () => {
 		// Talk timer off (a talk never ends by silence) and a short idle close, as the pre-pacer guard could not
 		// protect this case: the idle check used to look only at the talk.
-		const { conn, ws, media } = await connect(undefined, { talkSilenceTimeoutMs: 0, idleCloseMs: 1000 });
+		const { conn, ws, media } = await connect(200, { talkSilenceTimeoutMs: 0, idleCloseMs: 1000 });
 		const closed = vi.fn();
 		conn.onClosed = closed;
 		conn.handleMediaEvent({ event: 'media', media: { tag: '55555555-a0', chunk: 1, timestamp: 0, payload: 'AAAA' } });
@@ -398,5 +399,47 @@ describe('TranslatorConnection pacing', () => {
 		expect(media).toHaveLength(5); // 100 ms = five frames in flight
 		await vi.advanceTimersByTimeAsync(1000);
 		expect(media).toHaveLength(50);
+	});
+	it('takes the provider default when no lead is configured: OpenAI chunks pass straight through, xAI is paced', async () => {
+		// OpenAI: 1 s of lead, so a 400 ms chunk (20 frames) is forwarded whole as it arrives.
+		const openai = makeHarness(undefined);
+		const openaiConn = new TranslatorConnection('55555555-a0', { targetLanguage: 'fr' }, openai.runtime);
+		const openaiMedia: number[] = [];
+		openaiConn.onAudioFrame = (_tag, seq) => openaiMedia.push(seq);
+		await flushMicrotasks();
+		openai.sockets[0].fireOpen();
+		for (let i = 0; i < 20; i++) openai.sockets[0].fireMessage(audioDelta());
+		expect(openaiMedia).toHaveLength(20);
+
+		// xAI: the short lead; only its ten frames go out at once.
+		const { runtime, sockets } = makeHarness(undefined, { xaiApiKey: 'x-key' });
+		const conn = new TranslatorConnection('55555555-a0', { targetLanguage: 'fr', provider: 'xai' }, runtime);
+		const media: number[] = [];
+		conn.onAudioFrame = (_tag, seq) => media.push(seq);
+		await flushMicrotasks();
+		const ws = sockets[0];
+		ws.fireOpen();
+		ws.fireMessage(JSON.stringify({ type: 'session.created', session: { id: 's' } }));
+		ws.fireMessage(JSON.stringify({ type: 'session.updated', session: { id: 's' } }));
+		for (let i = 0; i < 20; i++) ws.fireMessage(audioDelta());
+		expect(media).toHaveLength(10);
+	});
+
+	it('stamps speech that arrives late contiguously, and a pause the provider sent as a gap', async () => {
+		const { ws, media } = await connect(0);
+		ws.fireMessage(audioDelta());
+		// The next frame of the same speech arrives 150 ms late: no hole in the RTP timeline.
+		await vi.advanceTimersByTimeAsync(170);
+		ws.fireMessage(audioDelta());
+		expect(media[1][1] - media[0][1]).toBe(960);
+
+		// Silence in the provider's audio (a DTX frame, dropped), then speech: the pause is in the timeline.
+		await vi.advanceTimersByTimeAsync(20);
+		mockInDtx = true;
+		ws.fireMessage(audioDelta());
+		mockInDtx = false;
+		await vi.advanceTimersByTimeAsync(150);
+		ws.fireMessage(audioDelta());
+		expect(media[2][1] - media[1][1]).toBeGreaterThan(960 + 100 * 48);
 	});
 });

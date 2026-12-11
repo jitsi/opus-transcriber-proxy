@@ -200,6 +200,8 @@ and announces, the per-source fan-in.
   ends it also logs the totals (`agent: mix ended: packets=... latePackets=...`). Each move of an anchor is
   logged at debug.
 
+A frame of agent speech that arrives late is stamped contiguously, not as a gap (`RtpTimestamper.nextFrameTimestamp(continuesSpeech)`, see `translate.md`): `AgentProxy` marks a frame as continuing the previous one unless something was left out between them (a DTX or silent frame, a barge-in `clear`, a frame dropped at the queue's cap), so an agent that streams speech in chunks at about real time is not heard with a hole wherever a chunk was over 100 ms late. The agent's pace lead stays short, unlike OpenAI's on `/translate`: audio already released cannot be recalled by a barge-in.
+
 Agent-specific control events on the customer leg: `clear` (barge-in — drops the pacer's queued,
 not-yet-released audio; only the ≤ AGENT_PACE_LEAD_MS already released can still play out) and
 `mark` (playback checkpoint, echoed back when the pacer releases past it — approximates "played",

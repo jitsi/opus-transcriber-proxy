@@ -21,7 +21,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { DEFAULT_PACE_LEAD_MS, parseIntOr, parseIntOrUndefined, parsePaceLeadMs } from '../../src/translate/env';
+import { DEFAULT_PACE_LEAD_MS, parseIntOr, parseIntOrUndefined, parsePaceLeadMs, parseTranslationPaceLeadMs } from '../../src/translate/env';
 
 describe('parseIntOr / parseIntOrUndefined', () => {
 	it('fall back on unset and non-numeric values', () => {
@@ -86,5 +86,29 @@ describe('parsePaceLeadMs', () => {
 		const { result, warnings } = parse('5000');
 		expect(result).toBe(5000);
 		expect(warnings).toEqual([expect.stringMatching(/jitter buffer/)]);
+	});
+});
+
+describe('parseTranslationPaceLeadMs', () => {
+	const parse = (value: string | undefined) => {
+		const warnings: string[] = [];
+		const result = parseTranslationPaceLeadMs(value, (m) => warnings.push(m));
+		return { result, warnings };
+	};
+
+	it('is undefined when unset or empty, so the provider default applies', () => {
+		expect(parse(undefined)).toEqual({ result: undefined, warnings: [] });
+		expect(parse('')).toEqual({ result: undefined, warnings: [] });
+	});
+
+	it('takes a set value as parsePaceLeadMs does', () => {
+		expect(parse('0')).toEqual({ result: 0, warnings: [] });
+		expect(parse('600')).toEqual({ result: 600, warnings: [] });
+		expect(parse('10').result).toBe(20);
+	});
+
+	it('warns and leaves the provider default for a value it refuses', () => {
+		expect(parse('abc')).toEqual({ result: undefined, warnings: [expect.stringMatching(/not a whole number.*provider's default/)] });
+		expect(parse('-200')).toEqual({ result: undefined, warnings: [expect.stringMatching(/negative; using the provider's default/)] });
 	});
 });

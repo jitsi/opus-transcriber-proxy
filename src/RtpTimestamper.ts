@@ -41,6 +41,8 @@
  *     than the buffered media (a real pause between utterances). Insert that
  *     silence as a proportional jump in the RTP timestamp, so a 10 s gap between
  *     responses is reflected as ~10 s of RTP time rather than being collapsed.
+ *     The exception is a frame the caller knows to continue the previous one's
+ *     speech, which was only delivered late: see {@link nextFrameTimestamp}.
  *
  * `gapThresholdMs` swallows scheduling jitter so near-real-time delivery does
  * not sprinkle the stream with tiny spurious gaps. The sequence number is an
@@ -60,6 +62,11 @@ export interface RtpTimestamperOptions {
 	 * Below this, delivery jitter is treated as contiguous. Default 100.
 	 */
 	gapThresholdMs?: number;
+	/**
+	 * Longest idle (ms past the buffered media) that a frame the caller says continues the previous one's
+	 * speech is taken as late delivery and not as silence (see `nextFrameTimestamp`). Default 500.
+	 */
+	lateToleranceMs?: number;
 	/** Injectable wall clock (ms). Defaults to Date.now. Override in tests. */
 	now?: () => number;
 }
@@ -84,6 +91,7 @@ export class RtpTimestamper {
 	private readonly frameDurationMs: number;
 	private readonly samplesPerFrame: number;
 	private readonly gapThresholdMs: number;
+	private readonly lateToleranceMs: number;
 	private readonly now: () => number;
 
 	private nextTimestamp = 0;
@@ -96,6 +104,7 @@ export class RtpTimestamper {
 		this.frameDurationMs = options.frameDurationMs ?? FRAME_DURATION_MS;
 		this.samplesPerFrame = Math.round((this.clockRate / 1000) * this.frameDurationMs);
 		this.gapThresholdMs = options.gapThresholdMs ?? 100;
+		this.lateToleranceMs = options.lateToleranceMs ?? 500;
 		this.now = options.now ?? Date.now;
 	}
 
@@ -103,15 +112,25 @@ export class RtpTimestamper {
 	 * Compute the RTP timing for the next 20 ms frame. Inserts a silence gap when
 	 * the source idled longer than the audio already buffered for playout, and is
 	 * guaranteed monotonic in the timestamp.
+	 *
+	 * `continuesSpeech` says the source produced no silence between the previous frame and this one: the
+	 * two are adjacent in the source's own audio. Idle time before such a frame is then late delivery, not
+	 * a pause (a source that streams at about real time in chunks is a little late every few seconds), and
+	 * up to `lateToleranceMs` of it inserts no gap: the frame keeps the next contiguous timestamp, so a
+	 * receiver's jitter buffer treats it as a late packet, plays everything and adapts, where a timestamp
+	 * jump would make it play a hole in the middle of a word. Playout is re-anchored to now, since the
+	 * receiver's playout has slipped by the wait. Beyond the tolerance the idle time is a gap as usual.
 	 */
-	nextFrameTimestamp(): RtpFrameTiming {
+	nextFrameTimestamp(continuesSpeech = false): RtpFrameTiming {
 		const now = this.now();
 		if (this.playoutEndWall === undefined) {
 			this.playoutEndWall = now;
 		}
 
 		const idleMs = now - this.playoutEndWall;
-		if (idleMs > this.gapThresholdMs) {
+		if (idleMs > this.gapThresholdMs && continuesSpeech && idleMs <= this.lateToleranceMs) {
+			this.playoutEndWall = now;
+		} else if (idleMs > this.gapThresholdMs) {
 			// Source was silent longer than the buffered media — advance the RTP
 			// timeline by the real gap and re-anchor playout to now.
 			this.nextTimestamp += Math.round((idleMs / 1000) * this.clockRate);
