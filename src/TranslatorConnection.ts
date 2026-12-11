@@ -108,6 +108,27 @@ export type TranslatorCloseReason = 'local' | 'remote' | 'rejected' | 'idle' | '
  */
 const SESSION_USABLE_AUDIO_SAMPLES = 24000 * 2;
 
+// Input stall fill. A muted participant's frames simply stop, and both providers work on the audio they are
+// given, not on wall-clock time: with nothing appended they never hear the pause that ends the phrase, so the
+// translation of the last words stays inside the provider until the speaker unmutes and is heard then, ahead
+// of the new speech. Measured on both providers with a 12 s stall mid-speech: the held phrase came out only
+// after frames resumed, and within about a second of the stall once silence followed it (figures in
+// docs/claude/translate.md). So when no frame has arrived for INPUT_STALL_MS the connection appends the
+// silence that real time has put there, in step with the clock, up to INPUT_STALL_FILL_MAX_MS per stall (xAI
+// endpoints a phrase at about 400 ms of silence; 1 s flushed both providers). A shorter stall gets no more
+// silence than it lasted, and one under INPUT_STALL_MS none.
+//
+// INPUT_STALL_MS is half a second for two reasons. Frames that are held up and then arrive (a network stall,
+// a blocked event loop) come after whatever silence was appended meanwhile, which puts a pause that never
+// existed into the middle of a word, so the threshold has to be above the delays that happen. And a source
+// sending Opus DTX sends a frame about every 400 ms while it is silent: above that interval those frames
+// keep the stall from starting, so an unmuted, silent DTX source is not sent a stream of silence the provider
+// charges for and nobody is billed for.
+const INPUT_STALL_MS = 500;
+const INPUT_STALL_FILL_INTERVAL_MS = 100;
+const INPUT_STALL_FILL_MAX_MS = 1000;
+const INPUT_SAMPLES_PER_MS = 24;
+
 /**
  * A provider close on a connection younger than this is `rejected`, not `remote`, and so is paced by
  * the owner. It covers a close mid-handshake, right after it, and after a short run of audio: a
@@ -138,7 +159,7 @@ export interface TranslatorConnectionOptions {
 	 * interval, not the whole direction. Billing is linear in duration and the usage
 	 * endpoint sums each report's `duration_seconds`, so periodic deltas are
 	 * billing-equivalent to one cumulative report. Reporting-agnostic — the proxy
-	 * wires this to the usage reporter. `durationSeconds` is derived from the input
+	 * wires this to the usage reporter. `durationSeconds` is derived from the participant's
 	 * audio appended to the provider (24 kHz PCM).
 	 */
 	onUsageReport?: (durationSeconds: number, targetLanguage: string) => void;
@@ -182,16 +203,25 @@ export class TranslatorConnection {
 
 	/** The order of the source's packets by `chunk`; it also recognises a numbering that started again. */
 	private chunkOrder = new ChunkOrder();
+	// Input stall fill (see INPUT_STALL_MS): the pending check, when the last frame that was taken arrived,
+	// the time up to which the provider's input is accounted for (the end of that frame's audio, or of the
+	// silence appended since), and the silence appended in the current stall. The timer is armed by a frame
+	// only when none is pending, so the hot path sets no timer per frame.
+	private stallTimer?: ReturnType<typeof setTimeout>;
+	private lastFrameTakenAt = 0;
+	private inputCoveredUntil = 0;
+	private stallFilledMs = 0;
 	private lastTimestamp: number = -1;
 	private warnedChunkRestart = false;
 	private lastOpusFrameSize: number = -1;
 
 	private totalSamplesSent: number = 0;
 	private lastLoggedSecond: number = 0;
-	// Samples actually appended to the provider — the billable translated audio. Distinct from
+	// The participant's samples actually appended to the provider — the billable translated audio; the
+	// silence of the input stall fill is appended too and is not counted. Distinct from
 	// totalSamplesSent (which counts all decoded audio, including frames dropped before the socket
 	// opens); usage is billed from this so a stalled/never-connected session that drops its buffered
-	// audio isn't charged. See reportUsageDelta / sendAudioToOpenAI.
+	// audio isn't charged. See reportUsageDelta / sendAudioToProvider.
 	private sentSamples = 0;
 	// Samples already reported via onUsageReport. Each report fires the delta (sentSamples - reported)
 	// so periodic reports sum to the direction's translated total; see reportUsageDelta.
@@ -591,6 +621,15 @@ export class TranslatorConnection {
 			this.lastTimestamp = timestamp;
 		}
 
+		// The frame is taken (not a late or repeated packet, which must not pass for the source resuming): it
+		// ends any stall and gives the next one its own budget.
+		this.lastFrameTakenAt = this._lastMediaTime;
+		this.inputCoveredUntil = this._lastMediaTime + FRAME_DURATION_MS;
+		this.stallFilledMs = 0;
+		if (this.stallTimer === undefined) {
+			this.armStallTimer(INPUT_STALL_MS);
+		}
+
 		if (this.decoderStatus === 'ready' && this.opusDecoder) {
 			this.processOpusFrame(opusFrame);
 		} else if (this.decoderStatus === 'pending') {
@@ -605,6 +644,59 @@ export class TranslatorConnection {
 			}
 		} else {
 			this.log(`Not queueing opus frame for tag: ${this.localTag}: decoder ${this.decoderStatus}`);
+		}
+	}
+
+	private armStallTimer(delayMs: number): void {
+		// Clamped: a step of the wall clock must neither park the check far in the future nor spin it.
+		this.stallTimer = setTimeout(() => this.checkInputStall(), Math.min(INPUT_STALL_MS, Math.max(0, delayMs)));
+		unrefTimer(this.stallTimer);
+	}
+
+	/**
+	 * Append silence to the provider while the source sends nothing (see INPUT_STALL_MS), so the provider
+	 * hears the pause and finishes the phrase it holds. The silence is not reported as usage and does not
+	 * count toward the session being usable: it is not the participant's audio. (The provider still takes it
+	 * as input audio.)
+	 */
+	private checkInputStall(): void {
+		this.stallTimer = undefined;
+		if (this.isClosed) return;
+		const now = Date.now();
+		const sinceFrame = now - this.lastFrameTakenAt;
+		if (sinceFrame < INPUT_STALL_MS) {
+			// Frames arrived since the timer was set (or the clock stepped back): look again once the newest
+			// could have stalled.
+			this.armStallTimer(INPUT_STALL_MS - sinceFrame);
+			return;
+		}
+		// Not ahead of the participant's own audio: while the session is connecting that audio waits in the
+		// PCM buffer, and while the decoder initialises in the frame queue. The timer stays, so a stall still
+		// in progress when they have gone out is filled then, in one append; one that ended meanwhile is not.
+		const ready = this.connectionStatus === 'connected' && this.providerWebSocket !== undefined
+			&& this.decoderStatus !== 'pending' && this.pendingOpusFrames.length === 0;
+		if (ready) {
+			// Whole 20 ms frames only; the remainder stays uncovered and goes out with the next fill.
+			const fillMs = Math.min(now - this.inputCoveredUntil, INPUT_STALL_FILL_MAX_MS - this.stallFilledMs);
+			const frames = Math.floor(fillMs / FRAME_DURATION_MS);
+			if (frames > 0) {
+				const ms = frames * FRAME_DURATION_MS;
+				if (this.stallFilledMs === 0) {
+					this.log(`[${this.options.targetLanguage}] no media for ${sinceFrame} ms on tag ${this.localTag}: appending silence`);
+				}
+				if (!this.sendAudioToProvider(safeToBase64(new Uint8Array(ms * INPUT_SAMPLES_PER_MS * 2)), 0)) {
+					// The send failed and said so. Give this stall up, so the failure is logged once and not at
+					// every step; the next frame starts a new check.
+					this.runtime.logger.warn(`[${this.connectionId}] Stopped appending silence for tag ${this.localTag}: the send failed`);
+					return;
+				}
+				this.inputCoveredUntil += ms;
+				this.stallFilledMs += ms;
+			}
+		}
+		// Until the budget is spent; the next frame starts a new stall check.
+		if (this.stallFilledMs < INPUT_STALL_FILL_MAX_MS) {
+			this.armStallTimer(INPUT_STALL_FILL_INTERVAL_MS);
 		}
 	}
 
@@ -728,10 +820,11 @@ export class TranslatorConnection {
 		}
 	}
 
-	private sendAudioToProvider(encodedAudio: string, sampleCount: number): void {
+	/** Append base64 PCM to the provider; false when it could not be sent (logged here). */
+	private sendAudioToProvider(encodedAudio: string, sampleCount: number): boolean {
 		if (!this.providerWebSocket) {
 			this.logError(`No websocket available for tag: ${this.localTag}`);
-			return;
+			return false;
 		}
 
 		try {
@@ -742,7 +835,8 @@ export class TranslatorConnection {
 				type: 'session.input_audio_buffer.append',
 				audio: encodedAudio,
 			}));
-			// Bill only audio actually appended to the provider (see reportUsageDelta).
+			// Count toward usage only the participant's audio actually appended (see reportUsageDelta); the
+			// stall fill passes 0.
 			this.sentSamples += sampleCount;
 			if (!this.sessionUsableReported && this.sentSamples >= SESSION_USABLE_AUDIO_SAMPLES) {
 				this.sessionUsableReported = true;
@@ -752,8 +846,10 @@ export class TranslatorConnection {
 				name: 'backend_audio_sent',
 				worker: 'opus-transcriber-proxy',
 			});
+			return true;
 		} catch (error) {
 			this.logError(`Failed to send audio to ${this.provider.name} for tag ${this.localTag}`, error);
+			return false;
 		}
 	}
 
@@ -1085,6 +1181,10 @@ export class TranslatorConnection {
 		if (this.idleTimer !== undefined) {
 			clearInterval(this.idleTimer);
 			this.idleTimer = undefined;
+		}
+		if (this.stallTimer !== undefined) {
+			clearTimeout(this.stallTimer);
+			this.stallTimer = undefined;
 		}
 
 		// Stop the periodic usage timer and flush the final remaining delta for this direction. Every
