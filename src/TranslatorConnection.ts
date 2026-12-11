@@ -18,7 +18,7 @@ import { RtpTimestamper, RTP_CLOCK_RATE, FRAME_DURATION_MS } from './RtpTimestam
 import { MediaPacer } from './MediaPacer';
 import { bytesToBase64, base64ToBytes } from './translate/base64';
 import { unrefTimer } from './translate/timers';
-import { DEFAULT_PACE_LEAD_MS, PACE_PASS_THROUGH_MS } from './translate/env';
+import { DEFAULT_PACE_LEAD_MS, PACE_HOLD_MS, PACE_PASS_THROUGH_MS } from './translate/env';
 import { ChunkOrder } from './translate/chunkOrder';
 import { wireInteger } from './translate/wireInteger';
 import { markVoiceRefused, refusedVoiceOf } from './translate/voices';
@@ -217,11 +217,17 @@ export class TranslatorConnection {
 	// with a lead of PACE_PASS_THROUGH_MS, under which audio delivered at about real time (OpenAI: 400 ms chunks)
 	// is never held: the listener's jitter buffer then sees the chunks as they come and adapts to them, which
 	// hides a chunk that is a little late, where the same audio smoothed to a short lead is heard with breaks.
-	// The first time a frame has to wait (the stream is over PACE_PASS_THROUGH_MS ahead of real time) the
-	// stream is one that bursts, and the lead drops to DEFAULT_PACE_LEAD_MS for the rest of the connection.
+	// When the stream runs over PACE_PASS_THROUGH_MS ahead of real time it is one that bursts, and the lead
+	// drops to DEFAULT_PACE_LEAD_MS until the stream has kept within PACE_PASS_THROUGH_MS for PACE_HOLD_MS:
+	// a provider that bursts every phrase stays paced, and a real-time stream that once delivered a backlog
+	// at once (after a stall on either side) goes back to passing through.
 	private readonly pacer?: MediaPacer<VoiceFrame>;
-	/** The pacer still has its pass-through lead and may yet drop to the pacing one (no lead was configured). */
-	private pacerPassingThrough = false;
+	/** No lead was configured, so the pacer's lead follows the stream (see above). */
+	private adaptivePacing = false;
+	/** While the lead follows the stream: the time until which the stream is paced; 0 while it passes through. */
+	private pacedUntil = 0;
+	/** The pacer dropped queued frames since its last release: the next one released does not continue the last. */
+	private pacerDroppedSinceRelease = false;
 	// Whether the previous voice frame's speech was broken off since it came: the provider's audio held
 	// silence (a dropped DTX frame), a delta failed to encode, the talk ended, or no voice frame has come yet.
 	// A voice frame with this unset continues the previous one's speech. Where the provider sends its pauses
@@ -323,7 +329,7 @@ export class TranslatorConnection {
 		this.measureLatency = runtime.config.debug;
 		this.talkSilenceTimeoutMs = runtime.config.talkSilenceTimeoutMs ?? 350;
 		const paceLeadMs = runtime.config.paceLeadMs ?? PACE_PASS_THROUGH_MS;
-		this.pacerPassingThrough = runtime.config.paceLeadMs === undefined;
+		this.adaptivePacing = runtime.config.paceLeadMs === undefined;
 		// The timestamper keeps its default gap threshold with the pacer in front: paced frames reach it a full
 		// lead ahead of their playout, so an event-loop stall registers only as idle time beyond the lead, and
 		// the threshold absorbs a stall of up to the lead plus itself before a silence gap is spliced in.
@@ -334,7 +340,11 @@ export class TranslatorConnection {
 				frameDurationMs: FRAME_DURATION_MS,
 				maxQueuedFrames: MAX_PACED_FRAMES,
 				overflowDropFrames: OVERFLOW_DROP_FRAMES,
-				onFrame: (frame) => this.sendAudioFrame(frame.data, frame.audioLevel, frame.continuesSpeech),
+				onFrame: (frame) => {
+					const continuesSpeech = frame.continuesSpeech && !this.pacerDroppedSinceRelease;
+					this.pacerDroppedSinceRelease = false;
+					this.sendAudioFrame(frame.data, frame.audioLevel, continuesSpeech);
+				},
 			});
 			// One line for the first failure and a total at close: a deterministic throw would otherwise log
 			// once per released frame, 50 a second per direction, and 150 in a row at a close-time flush.
@@ -345,6 +355,7 @@ export class TranslatorConnection {
 				}
 			};
 			this.pacer.onOverflow = (dropped) => {
+				this.pacerDroppedSinceRelease = true;
 				this.pacerFramesDropped += dropped;
 				this.metricBatcher.increment({ name: 'translation_paced_frames_dropped', worker: 'opus-transcriber-proxy', errorType: 'overflow', count: dropped });
 				if (!this.warnedPacerOverflow) {
@@ -881,14 +892,8 @@ export class TranslatorConnection {
 							this.silenceSinceVoice = false;
 							if (this.pacer) {
 								this.pacer.push({ data: frame.data, audioLevel: frame.audioLevel, continuesSpeech });
-								if (this.pacerPassingThrough && this.pacer.queuedFrames > 0) {
-									// The frame had to wait: this stream runs well ahead of real time, so pace it.
-									this.pacerPassingThrough = false;
-									this.pacer.setLeadMs(DEFAULT_PACE_LEAD_MS);
-									this.log(
-										`[${this.options.targetLanguage}] audio for tag ${this.localTag} is over ${PACE_PASS_THROUGH_MS} ms ahead ` +
-											`of real time: pacing it at ${DEFAULT_PACE_LEAD_MS} ms from here on`,
-									);
+								if (this.adaptivePacing) {
+									this.followStream(this.pacer);
 								}
 							} else {
 								this.sendAudioFrame(frame.data, frame.audioLevel, continuesSpeech);
@@ -969,6 +974,28 @@ export class TranslatorConnection {
 			// Notify before doClose() detaches the callbacks.
 			this.onError?.(this.localTag, `${provider.name} service sent error message: ${describeErrorFrame(parsedMessage)}`);
 			this.doClose(true, 'error');
+		}
+	}
+
+	/**
+	 * Set the pacer's lead from how far ahead of real time the stream runs (no lead was configured): pace a
+	 * stream that bursts, pass one through that keeps to about real time. Called after each push.
+	 */
+	private followStream(pacer: MediaPacer<VoiceFrame>): void {
+		const now = Date.now();
+		if (pacer.aheadMs > PACE_PASS_THROUGH_MS) {
+			if (this.pacedUntil === 0) {
+				pacer.setLeadMs(DEFAULT_PACE_LEAD_MS);
+				this.log(
+					`[${this.options.targetLanguage}] audio for tag ${this.localTag} is over ${PACE_PASS_THROUGH_MS} ms ahead of ` +
+						`real time: pacing it at ${DEFAULT_PACE_LEAD_MS} ms`,
+				);
+			}
+			this.pacedUntil = now + PACE_HOLD_MS;
+		} else if (this.pacedUntil !== 0 && now >= this.pacedUntil) {
+			this.pacedUntil = 0;
+			pacer.setLeadMs(PACE_PASS_THROUGH_MS);
+			this.log(`[${this.options.targetLanguage}] audio for tag ${this.localTag} has kept to real time: passing it through again`);
 		}
 	}
 
