@@ -32,12 +32,16 @@ export function parseIntOrUndefined(value: string | undefined): number | undefin
 }
 
 /**
- * The agent pacer's default lead (ms), and xAI's `TranslationProviderSpec.defaultPaceLeadMs`. See
- * `TranslationRuntimeConfig.paceLeadMs`.
+ * The lead (ms) of a pacer that is pacing: the agent's default, and what a translation direction paces at once
+ * its provider has been seen to run ahead of real time. See `TranslationRuntimeConfig.paceLeadMs`.
  */
 export const DEFAULT_PACE_LEAD_MS = 200;
-/** OpenAI's `TranslationProviderSpec.defaultPaceLeadMs`: twice the furthest its audio was seen ahead of real time. */
-export const OPENAI_DEFAULT_PACE_LEAD_MS = 1000;
+/**
+ * How far ahead of real time (ms) a translation direction's audio may run and still be forwarded as it arrives,
+ * while `TRANSLATION_PACE_LEAD_MS` is unset. Twice the furthest a provider that delivers at about real time was
+ * seen ahead (OpenAI: 400 ms chunks, at most about 0.5 s ahead), and well inside a client's jitter buffer (4 s).
+ */
+export const PACE_PASS_THROUGH_MS = 1000;
 /** Below one 20 ms frame no frame could ever fit the lead; `MediaPacer` raises such a lead to one frame. */
 const MIN_PACE_LEAD_MS = 20;
 /** A lead this large exceeds the jitter buffer the pacer exists to protect (about 4 s); accepted, but warned. */
@@ -53,8 +57,8 @@ export function parsePaceLeadMs(value: string | undefined, warn: (message: strin
 
 /**
  * `TRANSLATION_PACE_LEAD_MS` for the translation runtimes: as `parsePaceLeadMs`, except that unset, and a
- * value refused with a warning, are `undefined`, so the connection takes its provider's default lead
- * (`TranslationProviderSpec.defaultPaceLeadMs`).
+ * value refused with a warning, are `undefined`, so the connection chooses the lead from what its provider's
+ * audio does (`TranslationRuntimeConfig.paceLeadMs`).
  */
 export function parseTranslationPaceLeadMs(value: string | undefined, warn: (message: string) => void): number | undefined {
 	return parsePaceLead(
@@ -62,7 +66,7 @@ export function parseTranslationPaceLeadMs(value: string | undefined, warn: (mes
 		warn,
 		'TRANSLATION_PACE_LEAD_MS',
 		undefined,
-		`the provider's default (OpenAI ${OPENAI_DEFAULT_PACE_LEAD_MS}, xAI ${DEFAULT_PACE_LEAD_MS})`,
+		`the default (audio up to ${PACE_PASS_THROUGH_MS} ms ahead of real time is forwarded as it arrives; a stream further ahead is paced at ${DEFAULT_PACE_LEAD_MS})`,
 	);
 }
 

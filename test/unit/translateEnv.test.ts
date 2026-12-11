@@ -96,7 +96,7 @@ describe('parseTranslationPaceLeadMs', () => {
 		return { result, warnings };
 	};
 
-	it('is undefined when unset or empty, so the provider default applies', () => {
+	it('is undefined when unset or empty, so the connection goes by the stream', () => {
 		expect(parse(undefined)).toEqual({ result: undefined, warnings: [] });
 		expect(parse('')).toEqual({ result: undefined, warnings: [] });
 	});
@@ -107,11 +107,11 @@ describe('parseTranslationPaceLeadMs', () => {
 		expect(parse('10').result).toBe(20);
 	});
 
-	it('warns and leaves the provider default for a value it refuses', () => {
+	it('warns and leaves the lead unset for a value it refuses', () => {
 		expect(parse('abc')).toEqual({
 			result: undefined,
-			warnings: [expect.stringMatching(/^TRANSLATION_PACE_LEAD_MS=abc is not a whole number.*provider's default \(OpenAI 1000, xAI 200\)/)],
+			warnings: [expect.stringMatching(/^TRANSLATION_PACE_LEAD_MS=abc is not a whole number of milliseconds; using the default \(audio up to 1000 ms ahead .* paced at 200\)/)],
 		});
-		expect(parse('-200')).toEqual({ result: undefined, warnings: [expect.stringMatching(/negative; using the provider's default/)] });
+		expect(parse('-200')).toEqual({ result: undefined, warnings: [expect.stringMatching(/negative; using the default \(audio up to 1000 ms ahead/)] });
 	});
 });

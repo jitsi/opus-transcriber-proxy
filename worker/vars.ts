@@ -444,7 +444,8 @@ export const WORKER_VARS = {
 	// How far ahead of real time translated audio is released to the bridge; 0 disables the pacing
 	// (the pre-pacer behaviour), so an override can roll it back without a release. A negative override
 	// is refused here by int(0); 1-19 is raised to one 20 ms frame by the runtime (parseTranslationPaceLeadMs),
-	// with a warning. Unset leaves each provider its own default (1000 OpenAI, 200 xAI); a value here applies to both.
+	// with a warning. Unset, the lead follows the stream (see TranslationRuntimeConfig.paceLeadMs);
+	// a value here is a fixed lead for every stream.
 	TRANSLATION_PACE_LEAD_MS: tunable(int(0)),
 	TRANSLATION_USAGE_URL: {},
 	TRANSLATION_USAGE_REPORT_INTERVAL_MS: { kv: int() },
