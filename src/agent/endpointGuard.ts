@@ -61,16 +61,35 @@ export function hostAllowed(host: string, allowedHosts: string[]): boolean {
 	});
 }
 
+/** The address an IP literal names, in one spelling (no URL brackets, IPv4-mapped IPv6 unwrapped), or undefined for a host name. */
+function literalAddress(host: string): string | undefined {
+	const literal = host.replace(/^\[(.*)\]$/, '$1');
+
+	return ipaddr.isValid(literal) ? ipaddr.process(literal).toString() : undefined;
+}
+
 /**
  * Whether a host is on the deny list, which has the allowlist's syntax: an entry matches its host and subdomains.
+ * An address entry matches that address however the URL spells it.
  *
- * @param {string} host - The endpoint hostname, lower-cased.
+ * @param {string} host - The endpoint hostname, as the URL has it.
  * @param {string[]} deniedHosts - The deny list; empty denies nothing.
  * @returns {boolean}
  */
 export function hostDenied(host: string, deniedHosts: string[]): boolean {
+	if (deniedHosts.length === 0) {
+		return false;
+	}
+
 	// A trailing dot names the same host, so it must not get past the list.
-	return deniedHosts.length > 0 && hostAllowed(host.replace(/\.+$/, ''), deniedHosts);
+	const name = host.toLowerCase().replace(/\.+$/, '');
+	const address = literalAddress(name);
+
+	if (address !== undefined) {
+		return deniedHosts.some(entry => literalAddress(entry.replace(/^\./, '')) === address);
+	}
+
+	return hostAllowed(name, deniedHosts);
 }
 
 /**
@@ -93,14 +112,8 @@ export function endpointPortError(url: URL, allowedPorts: number[]): string | nu
 export async function assertPublicEndpointHost(
 		host: string,
 		allowedHosts: string[],
-		allowPrivate = false,
-		deniedHosts: string[] = []): Promise<string | null> {
+		allowPrivate = false): Promise<string | null> {
 	const lower = host.toLowerCase();
-
-	// Before the allowlist and before any lookup: a denied host wins over both.
-	if (hostDenied(lower, deniedHosts)) {
-		return 'Agent endpoint host is in the configured denylist';
-	}
 
 	if (!hostAllowed(lower, allowedHosts)) {
 		return 'Agent endpoint host is not in the configured allowlist';

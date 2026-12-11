@@ -386,7 +386,7 @@ export const config = {
 		// Optional list of the TCP ports a customer endpoint may use (comma-separated). A URL without a port counts
 		// as its scheme's default, 443 for wss. Empty = any port.
 		allowedPorts: portList('AGENT_ALLOWED_PORTS', process.env.AGENT_ALLOWED_PORTS),
-		// How long (ms) the WebSocket handshake with the customer endpoint may go without progress before the dial fails.
+		// How long (ms) the WebSocket to the customer endpoint has to open before the dial fails.
 		dialTimeoutMs: positiveMs('AGENT_DIAL_TIMEOUT_MS', process.env.AGENT_DIAL_TIMEOUT_MS, 30000),
 		// Dev/same-host opt-in: skip the private/internal-address SSRF denylist so the agent endpoint may be on
 		// localhost or an internal IP. Removes SSRF protection - never enable where untrusted callers can reach

@@ -65,11 +65,14 @@ export const CLOSE_CODE_AGENT_ENDED = 4001;
  */
 export const CLOSE_CODE_ENDPOINT_UNREACHABLE = 4002;
 
+/** The reason of a dial that got no HTTP answer, and of one to a host the deployment denies (server.ts). */
+export const ENDPOINT_UNREACHABLE = 'endpoint unreachable';
+
 /** A short, stable reason for a failed dial, fitting the 123-byte WebSocket close reason. */
 export function dialFailureReason(message: string): string {
 	const refused = /Unexpected server response: (\d+)/.exec(message);
 	// The raw error names the addresses and ports the relay tried, so it stays in the local log.
-	return closeReason(refused ? `endpoint refused: HTTP ${refused[1]}` : 'endpoint unreachable');
+	return closeReason(refused ? `endpoint refused: HTTP ${refused[1]}` : ENDPOINT_UNREACHABLE);
 }
 
 // Bounds on buffering while the codecs / customer socket initialise (mirrors TranslatorConnection).
