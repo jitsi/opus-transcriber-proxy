@@ -420,6 +420,22 @@ describe('GeminiBackend', () => {
 			expect(first.readyState).toBe(3);
 		});
 
+		it('keeps a replaced connection open for the final of speech that had no interim yet', async () => {
+			const { ws: first, onFinal } = await connected();
+			first.simulateMessage(activity('ACTIVITY_START'));
+			await vi.advanceTimersByTimeAsync(ROTATE + 60_000);
+			await confirmSetup();
+
+			first.simulateMessage(activity('ACTIVITY_END'));
+			await flush();
+			expect(first.readyState).toBe(1);
+
+			first.simulateMessage(final('yes'));
+			await flush();
+			expect(onFinal).toHaveBeenCalledTimes(1);
+			expect(first.readyState).toBe(3);
+		});
+
 		it('ignores an error frame and a goAway on a replaced connection', async () => {
 			const { backend, ws: first } = await connected();
 			const onError = vi.fn();

@@ -73,6 +73,8 @@ interface GeminiSocket {
 	closing: boolean;
 	/** Ids are stable across the interims and the final of one utterance. */
 	utteranceId?: string;
+	/** Speech started (ACTIVITY_START or an interim) and its final has not arrived yet. */
+	awaitingFinal: boolean;
 	drainTimer?: ReturnType<typeof setTimeout>;
 	/** Frames are handled one after the other: decoding a Blob is async, and the order matters. */
 	inbox: Promise<void>;
@@ -196,6 +198,7 @@ export class GeminiBackend implements TranscriptionBackend {
 			inActivity: false,
 			retiring: false,
 			closing: false,
+			awaitingFinal: false,
 			inbox: Promise.resolve(),
 		};
 		const ready = new Promise<void>((resolve, reject) => {
@@ -452,7 +455,7 @@ export class GeminiBackend implements TranscriptionBackend {
 	/**
 	 * Flushes a replaced connection and closes it once its last final is in, or after a drain time.
 	 * The final of a pending utterance may come after its ACTIVITY_END, so the connection stays open
-	 * while it has an utterance with interims and no final.
+	 * while speech started on it and its final has not arrived.
 	 */
 	private retire(socket: GeminiSocket): void {
 		socket.retiring = true;
@@ -502,6 +505,7 @@ export class GeminiBackend implements TranscriptionBackend {
 			const text = interim.text.trim();
 			if (text) {
 				socket.utteranceId ??= crypto.randomUUID();
+				socket.awaitingFinal = true;
 				// A replaced connection sends only its final: its interims would interleave with the new connection's.
 				if (!socket.retiring) this.onInterimTranscription?.(this.createTranscriptionMessage(text, socket.utteranceId, true));
 			}
@@ -511,6 +515,7 @@ export class GeminiBackend implements TranscriptionBackend {
 			const text = final.text.trim();
 			const id = socket.utteranceId ?? crypto.randomUUID();
 			socket.utteranceId = undefined;
+			socket.awaitingFinal = false;
 			if (text) {
 				logger.debug(`Received final transcription from Gemini for ${this.tag}: ${text}`);
 				this.onCompleteTranscription?.(this.createTranscriptionMessage(text, id, false, final.languageCode || undefined));
@@ -524,10 +529,12 @@ export class GeminiBackend implements TranscriptionBackend {
 		const activity = message.voiceActivity?.type;
 		if (activity === 'ACTIVITY_START') {
 			socket.inActivity = true;
+			socket.awaitingFinal = true;
 		} else if (activity === 'ACTIVITY_END') {
 			socket.inActivity = false;
 			if (socket.retiring) {
-				if (socket.utteranceId === undefined) this.closeRetired(socket);
+				// Speech that produced no words gets no final: the drain timer closes the connection then.
+				if (!socket.awaitingFinal) this.closeRetired(socket);
 			} else if (socket === this.active && this.rotateWanted) {
 				this.rotate('soft limit, end of speech');
 			}

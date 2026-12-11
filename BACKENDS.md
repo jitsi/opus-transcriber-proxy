@@ -107,8 +107,9 @@ that, make before break:
    replacement.
 2. It opens a new connection and moves the audio to it after its `setupComplete`.
 3. It sends `audioStreamEnd` on the old connection. The old connection can still deliver its last
-   final, and its interims are not forwarded. The backend closes it after that final, at its
-   `ACTIVITY_END` when it has no utterance in progress, or after 5 s.
+   final, and its interims are not forwarded. The backend closes it after that final, or after 5 s.
+   If no speech started on it after its last final (no `ACTIVITY_START`, no interim), it closes at its
+   `ACTIVITY_END`.
 4. If the new connection fails, or does not confirm its setup within 10 s, the old connection stays
    in use. The backend tries again after 5 s, at the next pause in speech until the 60 s deadline.
 5. If the old connection closes before the new one is ready, the backend reports `onClosed`, and the
