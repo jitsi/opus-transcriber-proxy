@@ -23,13 +23,14 @@ import { parseConfigOverrides } from './serverInfo';
 import { extractSessionParameters, type ISessionParameters, redactCredentials } from './utils';
 import { TranscriberProxy, type TranscriptionMessage } from './transcriberproxy';
 import { TranslatorProxy } from './translatorproxy';
-import { AgentProxy, CLOSE_CODE_ENDPOINT_UNREACHABLE } from './agentproxy';
+import { AgentProxy, CLOSE_CODE_ENDPOINT_UNREACHABLE, ENDPOINT_UNREACHABLE } from './agentproxy';
 import { closeReason } from './agent/closeReason';
 import { DialResolution, ResolvedDial, resolveDial } from './agent/dial';
 import type { MixStats } from './agent/mix/SourceTrack';
 import { mixEventCounts } from './agent/mix/metrics';
 import { resolveMixConfig } from './agent/mixConfig';
-import { assertPublicEndpointHost } from './agent/endpointGuard';
+import { assertPublicEndpointHost, endpointPortError, hostAllowed, hostDenied } from './agent/endpointGuard';
+import { openEndpointSocket } from './agent/endpointSocket';
 import { RequestFilteringHttpAgent, RequestFilteringHttpsAgent } from 'request-filtering-agent';
 import { normalizeTargetLanguage } from './TranslatorConnection';
 import { resolveTranslationProvider } from './translate/provider';
@@ -252,11 +253,22 @@ async function handleAgentUpgrade(
 		return;
 	}
 	const dial = resolution.dial;
-	const host = new URL(dial.url).hostname;
+	const dialUrl = new URL(dial.url);
+	const host = dialUrl.hostname;
 
-	// SSRF guard: reject endpoints that resolve to private/internal addresses (and enforce the optional host
-	// allowlist) before dialing out. The outbound agent checks the connected address again (filteringAgent).
-	const ssrfError = await assertPublicEndpointHost(host, config.agent.allowedHosts, config.agent.allowPrivateEndpoints);
+	// SSRF guard: reject endpoints that resolve to private/internal addresses (and enforce the optional port list and
+	// host lists) before dialing out. The outbound agent checks the connected address again (filteringAgent).
+	const portError = endpointPortError(dialUrl, config.agent.allowedPorts);
+
+	// A denied host fails as an unreachable one does, and only where the port list and the allowlist would let it through.
+	if (portError === null && hostAllowed(host, config.agent.allowedHosts) && hostDenied(host, config.agent.deniedHosts)) {
+		logger.warn(`Agent ${ids.agentId ?? '?'}: endpoint host is in AGENT_DENIED_HOSTS (host=${host})`);
+		failAgentPermanently(request, socket, head, ids, ENDPOINT_UNREACHABLE, true, 'ssrf');
+
+		return;
+	}
+
+	const ssrfError = portError ?? await assertPublicEndpointHost(host, config.agent.allowedHosts, config.agent.allowPrivateEndpoints);
 
 	if (ssrfError) {
 		failAgentPermanently(request, socket, head, ids, `${ssrfError} (host=${host})`, true, 'ssrf');
@@ -294,11 +306,14 @@ function handleAgentConnection(ws: WebSocket, endpoint: AgentEndpoint) {
 			endpointUrl: endpoint.url,
 			// The `ws` client here (not the runtime's OpenAI-shaped factory) so the forwarded
 			// Authorization header reaches the customer endpoint on the handshake.
+			// Past the dial timeout the socket errors, so AgentProxy fails the dial as for any unreachable endpoint.
 			createEndpointWebSocket: (url) =>
-				new WebSocket(url, {
+				openEndpointSocket(url, {
 					headers: endpoint.headers,
 					maxPayload: AGENT_ENDPOINT_MAX_MESSAGE_BYTES,
 					agent: filteringAgent(url),
+				}, config.agent.dialTimeoutMs, () => {
+					logger.warn(`Agent ${endpoint.agentId ?? '?'}: endpoint did not open within ${config.agent.dialTimeoutMs} ms`);
 				}) as unknown as IWebSocket,
 			customParameters: endpoint.customParameters,
 			agentId: endpoint.agentId,
