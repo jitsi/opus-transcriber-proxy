@@ -135,7 +135,9 @@ export interface TranslationRuntimeConfig {
 	 * (NetEQ: 200 packets, 4 s, by default) makes the client flush and lose part of the phrase while the
 	 * transcript arrives complete. `TranslatorConnection` therefore queues the encoded voice frames in a
 	 * `MediaPacer` and releases one per 20 ms, at most this far ahead of the playout clock. Unset: the
-	 * provider's default (`TranslationProviderSpec.defaultPaceLeadMs`: 200 for xAI, 1000 for OpenAI).
+	 * connection goes by the stream. Audio up to `PACE_PASS_THROUGH_MS` ahead of real time is forwarded as
+	 * it arrives (OpenAI's chunks, which a short lead smooths into audible breaks), and a stream that runs
+	 * further ahead is paced at `DEFAULT_PACE_LEAD_MS` from then on.
 	 * `0` disables pacing (frames are forwarded as they arrive, the pre-pacer behaviour); a value from 1 to 19
 	 * is raised to one frame (20 ms), since no frame could fit a smaller lead. The talk boundaries are
 	 * unaffected either way, since they were already measured against the projected playout.

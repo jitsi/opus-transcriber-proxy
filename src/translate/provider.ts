@@ -25,17 +25,20 @@
 //   open and audio flows at once; the only session field accepted is the target language; there is no
 //   transcript-done event (finals are the concatenated deltas, emitted at the talk-stop silence) and
 //   the target language must be one of a fixed list; the output audio is one continuous stream in
-//   chunks at about real time, forwarded as it arrives (`defaultPaceLeadMs`, `continuousOutput`).
+//   chunks at about real time.
 // - xAI (/v1/realtime/translations, grok-realtime-translation-fast): the server first sends
 //   `session.created`, the client answers `session.update`, and audio may flow only after
 //   `session.updated`; `session.output_transcript.updated` is a per-segment FINAL (its `text` equals
 //   the concatenated deltas, measured); any BCP-47 tag is accepted; the session is closed by the
 //   server after ~5 min without client frames and billed on wall-clock time, idle included, so an
 //   idle direction is closed proactively (`defaultIdleCloseMs`) and reopened on the next frame; the
-//   output audio is one burst per phrase, far ahead of real time, which the pacer releases at real time.
+//   output audio is one burst per phrase, far ahead of real time.
+//
+// How a provider delivers its output audio is deliberately not in the spec: the connection paces and
+// stamps it by what the stream does (see `TranslationRuntimeConfig.paceLeadMs`), so a new provider needs
+// no tuning here.
 
 import type { TranslationRuntimeConfig } from './runtime';
-import { DEFAULT_PACE_LEAD_MS, OPENAI_DEFAULT_PACE_LEAD_MS } from './env';
 import { isValidTargetLanguage } from '../textTranslate/TextTranslator';
 import { isVoiceRefused } from './voices';
 
@@ -81,24 +84,6 @@ export interface TranslationProviderSpec {
 	readonly serverTranscriptFinals: boolean;
 	/** Idle-close default when `TranslationRuntimeConfig.idleCloseMs` is unset; 0 disables. */
 	readonly defaultIdleCloseMs: number;
-	/**
-	 * Pacer lead when `TranslationRuntimeConfig.paceLeadMs` is unset: how far ahead of playout translated
-	 * audio may reach the bridge. xAI hands over a phrase seconds ahead of real time (measured up to 4.4 s),
-	 * so its lead is short and the pacer does the work. OpenAI delivers about 400 ms chunks at about real
-	 * time, never more than about 0.5 s ahead (measured), so its lead is above that and its audio passes
-	 * straight through, as before the pacer: the listener's jitter buffer then sees the chunks and adapts
-	 * to them, which hides a chunk that is a little late; smoothed to a short lead, the same lateness is
-	 * a break in the voice. The pacer still caps a burst the provider has not been seen to send.
-	 */
-	readonly defaultPaceLeadMs: number;
-	/**
-	 * Whether the output audio is one continuous stream that carries the pauses between phrases as
-	 * silence (OpenAI), or stops between phrases (xAI). Only on a continuous stream are two voice frames
-	 * with no silence between them known to be adjacent speech, so only there is a late one stamped as
-	 * late and not as a pause (`RtpTimestamper.nextFrameTimestamp`); xAI's phrases are delivered far
-	 * ahead of real time, so lateness inside one does not arise, and the time between two is a pause.
-	 */
-	readonly continuousOutput: boolean;
 	/** Whether the session takes a TTS voice, so per-source voices (./voices.ts) apply. */
 	readonly takesVoice: boolean;
 	/**
@@ -247,8 +232,6 @@ export function getTranslationProvider(id: TranslationProviderId, config: Transl
 			handshake: 'session',
 			serverTranscriptFinals: true,
 			defaultIdleCloseMs: XAI_DEFAULT_IDLE_CLOSE_MS,
-			defaultPaceLeadMs: DEFAULT_PACE_LEAD_MS,
-			continuousOutput: false,
 			takesVoice: true,
 			buildSessionUpdate: (targetLanguage, voice) => {
 				// The direction's own voice, else the configured one unless xAI has refused it, else none.
@@ -282,8 +265,6 @@ export function getTranslationProvider(id: TranslationProviderId, config: Transl
 		handshake: 'open',
 		serverTranscriptFinals: false,
 		defaultIdleCloseMs: 0,
-		defaultPaceLeadMs: OPENAI_DEFAULT_PACE_LEAD_MS,
-		continuousOutput: true,
 		takesVoice: false,
 		// Canonical session schema per openai/openai-cookbook examples/voice_solutions/realtime_translation_guide/:
 		// the target language under audio.output.language as a 2-letter ISO code. The endpoint rejects

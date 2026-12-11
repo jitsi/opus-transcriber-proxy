@@ -131,8 +131,8 @@ describe('TranslatorConnection pacing', () => {
 	});
 
 	async function connect(
-		// These tests state the lead they measure against; 'provider' leaves it unset, for the provider's default.
-		paceLeadMs: number | 'provider' = 200,
+		// These tests state the lead they measure against; 'unset' configures none, so the connection goes by the stream.
+		paceLeadMs: number | 'unset' = 200,
 		configOverrides: Partial<TranslationRuntime['config']> = {},
 	): Promise<{
 		conn: TranslatorConnection;
@@ -140,8 +140,9 @@ describe('TranslatorConnection pacing', () => {
 		media: Array<[number, number, number]>; // [rtpSequenceNumber, timestamp, audioLevel]
 		starts: Array<[string, number]>;
 		stops: Array<[string, number, { bytesSent: number; duration: number }]>;
+		runtime: TranslationRuntime;
 	}> {
-		const { runtime, sockets } = makeHarness(paceLeadMs === 'provider' ? undefined : paceLeadMs, configOverrides);
+		const { runtime, sockets } = makeHarness(paceLeadMs === 'unset' ? undefined : paceLeadMs, configOverrides);
 		const conn = new TranslatorConnection('55555555-a0', { targetLanguage: 'fr' }, runtime);
 		const media: Array<[number, number, number]> = [];
 		const starts: Array<[string, number]> = [];
@@ -153,7 +154,7 @@ describe('TranslatorConnection pacing', () => {
 		const ws = sockets[0];
 		ws.fireOpen();
 		await flushMicrotasks();
-		return { conn, ws, media, starts, stops };
+		return { conn, ws, media, starts, stops, runtime };
 	}
 
 	it('releases a burst at real time: the lead at once, then one frame per 20 ms, on a contiguous RTP timeline', async () => {
@@ -405,29 +406,47 @@ describe('TranslatorConnection pacing', () => {
 		await vi.advanceTimersByTimeAsync(1000);
 		expect(media).toHaveLength(50);
 	});
-	it('takes the provider default when no lead is configured: OpenAI chunks pass straight through, xAI is paced', async () => {
-		// OpenAI: 1 s of lead, so a 400 ms chunk (20 frames) is forwarded whole as it arrives.
-		const openai = makeHarness(undefined);
-		const openaiConn = new TranslatorConnection('55555555-a0', { targetLanguage: 'fr' }, openai.runtime);
-		const openaiMedia: number[] = [];
-		openaiConn.onAudioFrame = (_tag, seq) => openaiMedia.push(seq);
-		await flushMicrotasks();
-		openai.sockets[0].fireOpen();
-		for (let i = 0; i < 20; i++) openai.sockets[0].fireMessage(audioDelta());
-		expect(openaiMedia).toHaveLength(20);
+	describe('with no lead configured, by what the stream does', () => {
+		it('forwards audio that comes at about real time as it arrives, chunk after chunk', async () => {
+			const { ws, media } = await connect('unset');
+			for (let chunk = 1; chunk <= 5; chunk++) {
+				for (let i = 0; i < 20; i++) ws.fireMessage(audioDelta()); // 400 ms at once
+				expect(media).toHaveLength(chunk * 20);
+				await vi.advanceTimersByTimeAsync(400);
+			}
+			// A chunk that comes half a second early is still inside the pass-through lead.
+			for (let i = 0; i < 45; i++) ws.fireMessage(audioDelta());
+			expect(media).toHaveLength(145);
+		});
 
-		// xAI: the short lead; only its ten frames go out at once.
-		const { runtime, sockets } = makeHarness(undefined, { xaiApiKey: 'x-key' });
-		const conn = new TranslatorConnection('55555555-a0', { targetLanguage: 'fr', provider: 'xai' }, runtime);
-		const media: number[] = [];
-		conn.onAudioFrame = (_tag, seq) => media.push(seq);
-		await flushMicrotasks();
-		const ws = sockets[0];
-		ws.fireOpen();
-		ws.fireMessage(JSON.stringify({ type: 'session.created', session: { id: 's' } }));
-		ws.fireMessage(JSON.stringify({ type: 'session.updated', session: { id: 's' } }));
-		for (let i = 0; i < 20; i++) ws.fireMessage(audioDelta());
-		expect(media).toHaveLength(10);
+		it('paces a stream from the first time it runs over a second ahead, and for the rest of the connection', async () => {
+			const { ws, media, runtime } = await connect('unset');
+			for (let i = 0; i < 250; i++) ws.fireMessage(audioDelta()); // a 5 s phrase in one burst
+			expect(media).toHaveLength(50); // the first second had gone out before the stream showed what it is
+			expect(runtime.logger.debug).toHaveBeenCalledWith(expect.stringMatching(/over 1000 ms ahead of real time: pacing it at 200 ms/));
+
+			// Nothing more until playout has come within the pacing lead, then one frame per 20 ms.
+			await vi.advanceTimersByTimeAsync(800);
+			expect(media).toHaveLength(50);
+			await vi.advanceTimersByTimeAsync(20);
+			expect(media).toHaveLength(51);
+			await vi.advanceTimersByTimeAsync(100);
+			expect(media).toHaveLength(56);
+
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(media).toHaveLength(250);
+			for (let i = 0; i < 20; i++) ws.fireMessage(audioDelta()); // the next phrase
+			expect(media).toHaveLength(260); // ten frames, the pacing lead: the stream stays paced
+		});
+
+		it('keeps a configured lead whatever the stream does', async () => {
+			const { ws, media } = await connect(600);
+			for (let i = 0; i < 250; i++) ws.fireMessage(audioDelta());
+			expect(media).toHaveLength(30);
+			await vi.advanceTimersByTimeAsync(10_000);
+			for (let i = 0; i < 250; i++) ws.fireMessage(audioDelta());
+			expect(media).toHaveLength(280);
+		});
 	});
 
 	it('stamps speech that arrives late contiguously, and a pause the provider sent as a gap', async () => {
@@ -447,8 +466,8 @@ describe('TranslatorConnection pacing', () => {
 		ws.fireMessage(audioDelta());
 		expect(media[2][1] - media[1][1]).toBeGreaterThan(960 + 100 * 48);
 	});
-	it('keeps a late OpenAI chunk contiguous through the pacer at the default lead, and gaps a pause or a chunk that is too late', async () => {
-		const { ws, media } = await connect('provider');
+	it('keeps a late chunk contiguous through the pacer with no lead configured, and gaps a pause', async () => {
+		const { ws, media } = await connect('unset');
 		const chunk = () => {
 			for (let i = 0; i < 20; i++) ws.fireMessage(audioDelta());
 		};
@@ -494,7 +513,7 @@ describe('TranslatorConnection pacing', () => {
 		expect(media[1][1] - media[0][1]).toBeGreaterThan(960 + 100 * 48);
 	});
 
-	it('never stamps an xAI frame as late: xAI sends no silence between phrases, so the wait is a pause', async () => {
+	it('stamps late speech the same way on xAI: the rule does not depend on the provider', async () => {
 		const { runtime, sockets } = makeHarness(0, { xaiApiKey: 'x-key' });
 		const conn = new TranslatorConnection('55555555-a0', { targetLanguage: 'fr', provider: 'xai' }, runtime);
 		const timestamps: number[] = [];
@@ -507,7 +526,11 @@ describe('TranslatorConnection pacing', () => {
 		ws.fireMessage(audioDelta());
 		await vi.advanceTimersByTimeAsync(170);
 		ws.fireMessage(audioDelta());
-		expect(timestamps[1] - timestamps[0]).toBeGreaterThan(960 + 100 * 48);
+		expect(timestamps[1] - timestamps[0]).toBe(960);
+		// Once the talk has ended (300 ms here), what follows is a new phrase after a pause.
+		await vi.advanceTimersByTimeAsync(420);
+		ws.fireMessage(audioDelta());
+		expect(timestamps[2] - timestamps[1]).toBeGreaterThan(960 + 300 * 48);
 	});
 
 	it('logs at close how many late chunks were stamped as contiguous', async () => {

@@ -340,4 +340,38 @@ describe('MediaPacer', () => {
 		expect(pacer.clear()).toBe(2);
 		expect(pacer.queuedFrames).toBe(0);
 	});
+
+	describe('setLeadMs', () => {
+		it('a shorter lead releases nothing more until playout has come within it', () => {
+			const { pacer, released, advance } = manualPacer(1000);
+			for (let i = 0; i < 100; i++) pacer.push(frame(i));
+			expect(released).toHaveLength(50);
+			pacer.setLeadMs(200);
+			advance(800);
+			expect(released).toHaveLength(50);
+			advance(20);
+			expect(released).toHaveLength(51);
+			advance(100);
+			expect(released).toHaveLength(56);
+		});
+
+		it('a longer lead releases the queue up to it at once', () => {
+			const { pacer, released } = manualPacer(100);
+			for (let i = 0; i < 100; i++) pacer.push(frame(i));
+			expect(released).toHaveLength(5);
+			pacer.setLeadMs(1000);
+			expect(released).toHaveLength(50);
+		});
+
+		it('refuses a negative lead, raises one under a frame to a frame, and does nothing once closed', () => {
+			const { pacer, released } = manualPacer(100);
+			expect(() => pacer.setLeadMs(-1)).toThrow(RangeError);
+			pacer.setLeadMs(0);
+			for (let i = 0; i < 10; i++) pacer.push(frame(i));
+			expect(released).toHaveLength(1);
+			pacer.close();
+			pacer.setLeadMs(1000);
+			expect(released).toHaveLength(1);
+		});
+	});
 });

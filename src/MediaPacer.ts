@@ -92,7 +92,7 @@ type QueueItem<F> = { kind: 'frame'; frame: F } | { kind: 'mark'; name: string }
  * `F` is whatever the owner queues per 20 ms frame; the pacer only counts and releases them.
  */
 export class MediaPacer<F> {
-	private readonly leadMs: number;
+	private leadMs: number;
 	private readonly frameDurationMs: number;
 	private readonly maxQueuedFrames: number | undefined;
 	private readonly overflowDropFrames: number;
@@ -251,6 +251,21 @@ export class MediaPacer<F> {
 		this.queue = [];
 		this.frameCount = 0;
 		this.stopTimer();
+	}
+
+	/**
+	 * Change the lead for what is released from now on. Media already released stays released: after a
+	 * shorter lead nothing more goes out until playout has come within it; after a longer one the queue is
+	 * released up to it at once. A lead under one frame is raised to one, as in the constructor.
+	 */
+	setLeadMs(leadMs: number): void {
+		if (!(leadMs >= 0)) {
+			throw new RangeError(`MediaPacer: leadMs must be a non-negative number, got ${leadMs}`);
+		}
+		this.leadMs = Math.max(leadMs, this.frameDurationMs);
+		if (this.closed) return;
+		this.stopTimer(); // its wait was worked out from the old lead
+		this.drain();
 	}
 
 	private stopTimer(): void {
