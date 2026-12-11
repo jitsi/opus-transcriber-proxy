@@ -140,8 +140,11 @@ vi.mock('../../src/TranslatorConnection', () => ({
 	normalizeTargetLanguage: (lang: string) => lang,
 }));
 
+vi.mock('../../src/agent/endpointSocket', () => ({ openEndpointSocket: vi.fn() }));
+
 vi.mock('../../src/agentproxy', () => ({
 	CLOSE_CODE_ENDPOINT_UNREACHABLE: 4002,
+	ENDPOINT_UNREACHABLE: 'endpoint unreachable',
 	// Plain class (not vi.fn) so mockReset doesn't clear the implementation.
 	AgentProxy: class {
 		handlers: Record<string, (...args: any[]) => void> = {};
@@ -165,9 +168,10 @@ import { handleWebSocketConnection } from '../../src/server';
 import { config as mockedConfig } from '../../src/config';
 import { TranscriberProxy } from '../../src/transcriberproxy';
 import http from 'http';
-import { WebSocket, WebSocketServer } from 'ws';
+import { WebSocketServer } from 'ws';
 import { sessionManager } from '../../src/SessionManager';
 import { getInstruments } from '../../src/telemetry/instruments';
+import { openEndpointSocket } from '../../src/agent/endpointSocket';
 import logger from '../../src/logger';
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -681,13 +685,19 @@ describe('HTTP request handler', () => {
 			}
 		}
 
-		it('gives the endpoint socket the dial timeout as its handshake timeout', async () => {
+		it('gives the endpoint socket the dial timeout as its deadline to open, and logs when it passes', async () => {
 			await upgradeAgent({ dialTimeoutMs: 4321 }, 'wss://agent.example/ws', async () => {
 				await vi.waitFor(() => expect(agentSessions).toHaveLength(1));
 
 				agentSessions[0].options.createEndpointWebSocket('wss://agent.example/ws');
 
-				expect(WebSocket).toHaveBeenCalledWith('wss://agent.example/ws', expect.objectContaining({ handshakeTimeout: 4321 }));
+				expect(openEndpointSocket).toHaveBeenCalledWith('wss://agent.example/ws', expect.any(Object), 4321, expect.any(Function));
+				// `ws`'s own timeout counts idle time only, so it is not what bounds the dial.
+				expect(vi.mocked(openEndpointSocket).mock.calls[0][1]).not.toHaveProperty('handshakeTimeout');
+
+				vi.mocked(openEndpointSocket).mock.calls[0][3]();
+
+				expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('endpoint did not open within 4321 ms'));
 			});
 		});
 
@@ -708,13 +718,41 @@ describe('HTTP request handler', () => {
 			});
 		});
 
-		it('closes the bridge leg with the terminal code for a denied host that the allowlist accepts', async () => {
+		it('closes the bridge leg for a denied host that the allowlist accepts as for an unreachable one, and logs the cause', async () => {
 			await upgradeAgent({ allowedHosts: ['agent.example'], deniedHosts: ['agent.example'] }, 'wss://agent.example/ws', async (bridgeWs) => {
 				await vi.waitFor(() => expect(bridgeWs.close).toHaveBeenCalled());
 
-				expect(bridgeWs.close).toHaveBeenCalledWith(4002, 'Agent endpoint host is in the configured denylist (host=agent.example)');
+				// Neither the list nor the host is named in what leaves the relay.
+				expect(bridgeWs.close).toHaveBeenCalledWith(4002, 'endpoint unreachable');
+				expect(agentSessions).toHaveLength(0);
+				expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('endpoint host is in AGENT_DENIED_HOSTS (host=agent.example)'));
+			});
+		});
+
+		it('answers a denied host as any other host where the port list or the allowlist refuses it first', async () => {
+			await upgradeAgent({ deniedHosts: ['agent.example'], allowedPorts: [443] }, 'wss://agent.example:8443/ws', async (bridgeWs) => {
+				await vi.waitFor(() => expect(bridgeWs.close).toHaveBeenCalled());
+
+				expect(bridgeWs.close).toHaveBeenCalledWith(4002, 'Agent endpoint port 8443 is not in the configured port list (host=agent.example)');
 				expect(agentSessions).toHaveLength(0);
 			});
+			await upgradeAgent({ deniedHosts: ['agent.example'], allowedHosts: ['other.example'] }, 'wss://agent.example/ws', async (bridgeWs) => {
+				await vi.waitFor(() => expect(bridgeWs.close).toHaveBeenCalled());
+
+				expect(bridgeWs.close).toHaveBeenCalledWith(4002, 'Agent endpoint host is not in the configured allowlist (host=agent.example)');
+				expect(agentSessions).toHaveLength(0);
+			});
+		});
+
+		it('refuses a denied address in its IPv4-mapped IPv6 spelling, private endpoints allowed or not', async () => {
+			for (const allowPrivateEndpoints of [true, false]) {
+				await upgradeAgent({ deniedHosts: ['203.0.113.5'], allowPrivateEndpoints }, 'wss://[::ffff:203.0.113.5]/ws', async (bridgeWs) => {
+					await vi.waitFor(() => expect(bridgeWs.close).toHaveBeenCalled());
+
+					expect(bridgeWs.close).toHaveBeenCalledWith(4002, 'endpoint unreachable');
+					expect(agentSessions).toHaveLength(0);
+				});
+			}
 		});
 
 		it('closes the bridge leg with the terminal code for an endpoint URL with credentials, without repeating them', async () => {

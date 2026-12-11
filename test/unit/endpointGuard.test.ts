@@ -114,9 +114,28 @@ describe('endpointGuard.hostDenied', () => {
 		}
 	});
 
-	it('matches a host written with a trailing dot, which names the same host', () => {
+	it('matches a host written with a trailing dot or in upper case, which names the same host', () => {
 		expect(hostDenied('meet.example.com.', [ 'example.com' ])).toBe(true);
 		expect(hostDenied('example.com..', [ 'example.com' ])).toBe(true);
+		expect(hostDenied('Meet.Example.COM.', [ '.example.com' ])).toBe(true);
+	});
+
+	it('matches a denied address however the URL spells it', () => {
+		const hostOf = (url: string) => new URL(url).hostname;
+
+		for (const url of [ 'wss://203.0.113.5/ws', 'wss://[::ffff:203.0.113.5]/ws', 'wss://[::FFFF:cb00:7105]/ws',
+			'wss://0xcb.0.113.5/ws', 'wss://3405803781/ws' ]) {
+			expect(hostDenied(hostOf(url), [ '203.0.113.5' ]), url).toBe(true);
+		}
+		expect(hostDenied('203.0.113.5', [ '[::ffff:cb00:7105]' ])).toBe(true);
+		expect(hostDenied(hostOf('wss://[2001:DB8:0:0:0:0:0:1]/ws'), [ '[2001:db8::1]' ])).toBe(true);
+	});
+
+	it('denies no other address, and matches no address against a name or a name against an address', () => {
+		expect(hostDenied('203.0.113.6', [ '203.0.113.5' ])).toBe(false);
+		expect(hostDenied('[2001:db8::2]', [ '[2001:db8::1]' ])).toBe(false);
+		expect(hostDenied('203.0.113.5', [ 'example.com' ])).toBe(false);
+		expect(hostDenied('example.com', [ '203.0.113.5' ])).toBe(false);
 	});
 });
 
@@ -172,25 +191,10 @@ describe('endpointGuard.assertPublicEndpointHost', () => {
 		expect(await assertPublicEndpointHost('10.0.0.5', [ 'agents.example.com' ], true)).toMatch(/allowlist/);
 	});
 
-	it('resolves a host name that no list refuses', async () => {
+	it('resolves a host name that the allowlist accepts', async () => {
 		vi.mocked(lookup).mockResolvedValue([ { address: '93.184.216.34', family: 4 } ] as never);
 
-		expect(await assertPublicEndpointHost('agents.example.com', [ 'example.com' ], false, [ 'internal.example.net' ])).toBeNull();
+		expect(await assertPublicEndpointHost('agents.example.com', [ 'example.com' ])).toBeNull();
 		expect(lookup).toHaveBeenCalledTimes(1);
-	});
-
-	it('refuses a denied host although the allowlist accepts it, without resolving it', async () => {
-		expect(await assertPublicEndpointHost('meet.example.com', [ 'example.com' ], false, [ 'meet.example.com' ])).toMatch(/denylist/);
-		expect(await assertPublicEndpointHost('Meet.Example.COM.', [], false, [ '.example.com' ])).toMatch(/denylist/);
-		expect(lookup).not.toHaveBeenCalled();
-	});
-
-	it('refuses a denied host even when allowPrivate is set', async () => {
-		expect(await assertPublicEndpointHost('meet.example.com', [], true, [ 'example.com' ])).toMatch(/denylist/);
-	});
-
-	it('denies no host when the denylist is empty or left out', async () => {
-		expect(await assertPublicEndpointHost('8.8.8.8', [], false, [])).toBeNull();
-		expect(await assertPublicEndpointHost('8.8.8.8', [])).toBeNull();
 	});
 });

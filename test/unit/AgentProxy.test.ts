@@ -194,21 +194,21 @@ describe('AgentProxy', () => {
 		expect(errors).toEqual([ 'connect ECONNREFUSED 127.0.0.1:9094' ]);
 	});
 
-	it('a handshake that times out fails the dial as any unreachable endpoint does', async () => {
+	it('a dial past its deadline fails as any unreachable endpoint does', async () => {
 		const proxy = createProxy();
 		const lifecycle: any[] = [];
 		proxy.on('lifecycle', (e: any) => lifecycle.push(e));
 		proxy.on('error', () => undefined);
 		await settle();
 
-		// What `ws` does when its handshakeTimeout expires: an error, then the close.
-		endpointWs.fire('error', { message: 'Opening handshake has timed out' });
+		// What `ws` does when the pending socket is terminated at the deadline (endpointSocket.test.ts): an error, then the close.
+		endpointWs.fire('error', { message: 'WebSocket was closed before the connection was established' });
 		endpointWs.fire('close', { code: 1006, reason: '', wasClean: false });
 
 		expect(lifecycle).toEqual([ { state: 'failed', reason: 'endpoint unreachable' } ]);
 		expect(bridgeWs.closeCode).toBe(CLOSE_CODE_ENDPOINT_UNREACHABLE);
 		expect(bridgeWs.closeReason).toBe('endpoint unreachable');
-		expect(runtime.logger.error).toHaveBeenCalledWith('agent: endpoint WebSocket error: Opening handshake has timed out');
+		expect(runtime.logger.error).toHaveBeenCalledWith('agent: endpoint WebSocket error: WebSocket was closed before the connection was established');
 	});
 
 	it('an endpoint socket that cannot be created fails the dial the same way, and the cause is logged', async () => {
