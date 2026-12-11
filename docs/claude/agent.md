@@ -52,6 +52,11 @@ address for and for a denied host, whose code like its reason is that of a host 
 dial config the relay cannot act on and for the guard's other refusals; `protocol_violation`
 for a broken media contract) next to its reason: the provisioning
 API passes it on in `agent.failed`, so a consumer that sorts failures does not have to match the reason's wording.
+The guard returns the code with its reason (`EndpointRefusal`, from `endpointPortError` too), so a new refusal has to choose
+one; the denied host's is set where it is refused, in `server.ts`. `report()` takes a
+code only with `failed`. Every failed dial is `endpoint_unavailable` (`failDial`), whatever stopped it: an HTTP `401` and a
+private address refused at connect time by the filtering agent share the code of a host that is down, which
+`AGENT_REST_API.md` tells consumers.
 It only notes the endpoint socket's `error` at debug then too, and fails no dial: `ws` reports a handshake that the proxy's own close
 aborted (the bridge left, or a shutdown, while the dial was pending) as an error, which used to report `failed` and so
 ended an agent the bridge would have redialled.

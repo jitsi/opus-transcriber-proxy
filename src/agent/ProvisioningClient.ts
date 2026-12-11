@@ -239,6 +239,9 @@ export class ProvisioningClient {
 		return { status: 'ok', config };
 	}
 
+	/** Reports the media leg's state. Only `failed` carries a code. */
+	report(conference: string, agentId: string, state: 'failed', reason?: string, code?: AgentFailureCode): Promise<void>;
+	report(conference: string, agentId: string, state: Exclude<AgentLifecycleState, 'failed'>, reason?: string): Promise<void>;
 	async report(conference: string, agentId: string, state: AgentLifecycleState, reason?: string, code?: AgentFailureCode): Promise<void> {
 		if (!this.enabled) {
 			return;

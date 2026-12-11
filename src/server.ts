@@ -29,7 +29,7 @@ import { DialResolution, ResolvedDial, resolveDial } from './agent/dial';
 import type { MixStats } from './agent/mix/SourceTrack';
 import { mixEventCounts } from './agent/mix/metrics';
 import { resolveMixConfig } from './agent/mixConfig';
-import { assertPublicEndpointHost, ENDPOINT_HOST_UNRESOLVED, endpointPortError, hostAllowed, hostDenied } from './agent/endpointGuard';
+import { assertPublicEndpointHost, endpointPortError, hostAllowed, hostDenied } from './agent/endpointGuard';
 import { openEndpointSocket } from './agent/endpointSocket';
 import { RequestFilteringHttpAgent, RequestFilteringHttpsAgent } from 'request-filtering-agent';
 import { normalizeTargetLanguage } from './TranslatorConnection';
@@ -272,10 +272,7 @@ async function handleAgentUpgrade(
 	const ssrfError = portError ?? await assertPublicEndpointHost(host, config.agent.allowedHosts, config.agent.allowPrivateEndpoints);
 
 	if (ssrfError) {
-		// A host with no address fails the same way with the private-endpoint opt-in, there at the dial.
-		const code = ssrfError === ENDPOINT_HOST_UNRESOLVED ? 'endpoint_unavailable' : 'invalid_config';
-
-		failAgentPermanently(request, socket, head, ids, `${ssrfError} (host=${host})`, true, 'ssrf', code);
+		failAgentPermanently(request, socket, head, ids, `${ssrfError.reason} (host=${host})`, true, 'ssrf', ssrfError.code);
 
 		return;
 	}
@@ -361,7 +358,9 @@ function handleAgentConnection(ws: WebSocket, endpoint: AgentEndpoint) {
 	agentSession.on('lifecycle', ({ state, reason, code }: { state: AgentLifecycleState; reason?: string; code?: AgentFailureCode }) => {
 		const { conference, agentId } = endpoint;
 		if (conference !== undefined && agentId !== undefined) {
-			reports = reports.then(() => provisioning().report(conference, agentId, state, reason, code));
+			reports = reports.then(() => state === 'failed'
+				? provisioning().report(conference, agentId, state, reason, code)
+				: provisioning().report(conference, agentId, state, reason));
 		} else if (provisioning().enabled) {
 			logger.warn(`Agent lifecycle ${state} not reported: the dial URL carries no conference/agentId`);
 		}
