@@ -228,41 +228,6 @@ export const DEEPGRAM_RESPONSES = {
 	},
 };
 
-// Gemini backend responses
-export const GEMINI_RESPONSES = {
-	setup_complete: {
-		setupComplete: {},
-	},
-	server_content: {
-		serverContent: {
-			modelTurn: {
-				parts: [{ text: 'hello world' }],
-			},
-		},
-	},
-	server_content_empty: {
-		serverContent: {
-			modelTurn: {
-				parts: [{ text: '' }],
-			},
-		},
-	},
-	server_content_multiple_parts: {
-		serverContent: {
-			modelTurn: {
-				parts: [{ text: 'hello' }, { text: ' world' }],
-			},
-		},
-	},
-	error: {
-		error: {
-			code: 400,
-			message: 'Invalid request',
-			status: 'INVALID_ARGUMENT',
-		},
-	},
-};
-
 // Configuration fixtures
 export const TEST_CONFIGS = {
 	openai: {
@@ -281,8 +246,7 @@ export const TEST_CONFIGS = {
 	},
 	gemini: {
 		apiKey: 'test-gemini-key',
-		model: 'gemini-2.0-flash-exp',
-		transcriptionPrompt: 'Transcribe this audio.',
+		model: 'gemini-transcribe-live-1',
 	},
 	dummy: {
 		enabled: true,

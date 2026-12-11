@@ -55,7 +55,6 @@ describe('config', () => {
 		delete process.env.DEEPGRAM_PUNCTUATE;
 		delete process.env.DEEPGRAM_DIARIZE;
 		delete process.env.GEMINI_MODEL;
-		delete process.env.GEMINI_TRANSCRIPTION_PROMPT;
 		delete process.env.ENABLE_AGENT;
 		delete process.env.AGENT_PROVISIONING_URL;
 		delete process.env.AGENT_PROVISIONING_ROUTING;
@@ -650,13 +649,11 @@ describe('config', () => {
 		it('should load Gemini configuration', async () => {
 			vi.stubEnv('GEMINI_API_KEY', 'test-gemini-key');
 			vi.stubEnv('GEMINI_MODEL', 'gemini-2.0');
-			vi.stubEnv('GEMINI_TRANSCRIPTION_PROMPT', 'Custom gemini prompt');
 
 			const { config } = await import('../../src/config');
 
 			expect(config.gemini.apiKey).toBe('test-gemini-key');
 			expect(config.gemini.model).toBe('gemini-2.0');
-			expect(config.gemini.transcriptionPrompt).toBe('Custom gemini prompt');
 		});
 	});
 });

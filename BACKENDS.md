@@ -69,38 +69,58 @@ PROVIDERS_PRIORITY=openai,deepgram,gemini
 - `gpt-4o-transcribe` - Higher quality
 
 ### Google Gemini
-Uses Google's Gemini WebSocket-based BidiGenerateContent API for transcription.
-
-**Features:**
-- WebSocket-based streaming (similar to OpenAI)
-- Multimodal understanding
-- Good multilingual support
-- Streams PCM audio directly without batching
+Uses Google's dedicated speech-to-text model `gemini-transcribe-live-1` over the Gemini Live API
+(BidiGenerateContent WebSocket). The model only transcribes. It takes no prompt.
 
 **Configuration:**
 ```bash
-GEMINI_API_KEY=your-key-here
-GEMINI_MODEL=gemini-2.0-flash-exp
-GEMINI_TRANSCRIPTION_PROMPT="Your custom prompt here"
+GEMINI_API_KEY=your-key-here               # an AI Studio (Gemini API) key
+GEMINI_MODEL=gemini-transcribe-live-1      # default
+GEMINI_LANGUAGE_CODES=en-US,bg-BG          # optional BCP-47 hints; empty = automatic detection
+GEMINI_CUSTOM_VOCABULARY=Jitsi,jicofo      # optional terms to bias the recognition to
+GEMINI_ROTATE_AFTER_MS=480000              # replace the connection after 8 minutes (see below)
 
-# Make Gemini the default provider
 PROVIDERS_PRIORITY=gemini,openai,deepgram
 ```
 
-**Models:**
-- `gemini-2.0-flash-exp` - Fast, experimental (recommended for transcription)
-- `gemini-1.5-pro` - More stable
-- `gemini-1.5-flash` - Faster alternative
+A per-connection `lang` replaces `GEMINI_LANGUAGE_CODES`. Without hints the model detects the
+language and follows code-switching. Google lists 85+ languages; most of them, Bulgarian included,
+are marked "Experimental".
 
-**Note:** Native audio models (`gemini-2.5-flash-native-audio-*`) are designed for audio output (TTS/voice conversations) and will fail with transcription since we request TEXT output. Use `gemini-2.0-flash-exp` for transcription.
+**Protocol (measured against the API on 2026-12-10):**
+- Setup: `setup.model`, `setup.generationConfig.responseModalities: ["TEXT"]` and
+  `setup.inputAudioTranscription` (`languageCodes`, `customVocabulary`). Audio waits for `setupComplete`.
+- Audio: `realtimeInput.audio` with `mimeType: "audio/pcm;rate=16000"` (16 kHz mono PCM).
+- Interim: `serverContent.interimInputTranscription.text`, the text of the current utterance so far.
+- Final: `serverContent.inputTranscription.text` and `.languageCode` (for example `en`, `bg`). No timestamps.
+- Server VAD: `voiceActivity.type` is `ACTIVITY_START` or `ACTIVITY_END`.
+- `realtimeInput.audioStreamEnd` finalizes the pending utterance within about 0.3 s and the session
+  stays open. Speech that continues right after it can be lost until the VAD starts again, so the
+  backend sends it only from `forceCommit()` (idle audio) and on a replaced connection.
 
-**Technical Details:**
-- Uses WebSocket API: `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`
-- API version: v1beta (more stable than v1alpha, BidiGenerateContent not available in stable v1)
-- Streams raw PCM audio directly (no WAV conversion needed)
-- Audio sent at 24kHz (Gemini's native rate is 16kHz, but it handles 24kHz)
-- Returns complete transcriptions only (no interim results like OpenAI)
-- Setup message sent once at connection time (prompts cannot be updated mid-stream)
+**Connection limit:** the API closes a connection after 10 minutes. The backend replaces it before
+that, make before break:
+
+1. After `GEMINI_ROTATE_AFTER_MS`, the backend starts the replacement at once if nobody speaks.
+   Otherwise it waits for the next `ACTIVITY_END`. 60 s after `GEMINI_ROTATE_AFTER_MS`, or at a
+   `goAway`, it starts the replacement in any case. `GEMINI_ROTATE_AFTER_MS=0` disables only the timed
+   replacement.
+2. It opens a new connection and moves the audio to it after its `setupComplete`.
+3. It sends `audioStreamEnd` on the old connection. The old connection can still deliver its last
+   final, and its interims are not forwarded. The backend closes it after that final, or after 5 s.
+   If no speech started on it after its last final (no `ACTIVITY_START`, no interim), it closes at its
+   `ACTIVITY_END`.
+4. If the new connection fails, or does not confirm its setup within 10 s, the old connection stays
+   in use. The backend tries again after 5 s, at the next pause in speech until the 60 s deadline.
+5. If the old connection closes before the new one is ready, the backend reports `onClosed`, and the
+   new connection is closed too.
+
+Metrics: `gemini_connection_rotated` counts the replacements, and `gemini_api_error` with
+`errorType=rotation_failed` counts the failed attempts. Other `errorType` values: `setup_timeout`,
+`setup_closed`, `closed` (the server closed the connection in use), `websocket_error`, `api_error`,
+`handler_exception`.
+
+**Message ids:** the interims and the final of one utterance have the same `message_id`.
 
 ### Deepgram
 Uses Deepgram's WebSocket streaming API for real-time transcription.
@@ -591,7 +611,7 @@ Add your backend to `.env.example` with configuration options and usage notes.
 |---------|----------------|-------|
 | OpenAI  | 200-500ms | WebSocket streaming, very low latency |
 | Deepgram | ~300ms | WebSocket streaming, very low latency |
-| Gemini  | 3-4s | WebSocket streaming, slower responses |
+| Gemini  | ~0.3-0.8s after end of speech | `gemini-transcribe-live-1`, interims during speech |
 
 ### Quality
 
@@ -608,14 +628,14 @@ Run experiments using the `transcription-experiments` repo to compare quality fo
 Costs vary significantly. Check current pricing:
 - **OpenAI:** Based on audio duration (~$0.006/minute for Realtime API)
 - **Deepgram:** Based on audio duration (~$0.0043/minute for Nova-2)
-- **Gemini:** Based on API calls and input tokens
+- **Gemini:** see Google's pricing for `gemini-transcribe-live-1`
 
 ### Language Support
 
 All backends support multiple languages with auto-detection:
 - **OpenAI:** 50+ languages
 - **Deepgram:** 35+ languages
-- **Gemini:** 100+ languages (via Gemini's multimodal capabilities)
+- **Gemini:** 85+ languages, with code-switching (most marked "Experimental" by Google)
 
 ## Testing
 

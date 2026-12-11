@@ -240,8 +240,24 @@ export const config = {
 	// Gemini configuration
 	gemini: {
 		apiKey: process.env.GEMINI_API_KEY || '',
-		model: process.env.GEMINI_MODEL || 'gemini-2.0-flash-exp',
-		transcriptionPrompt: process.env.GEMINI_TRANSCRIPTION_PROMPT || undefined,
+		// The dedicated speech-to-text model of the Live API (see GeminiBackend.ts).
+		model: process.env.GEMINI_MODEL || 'gemini-transcribe-live-1',
+		// BCP-47 language hints, comma-separated (e.g. "en-US,bg-BG"). Empty = automatic detection,
+		// with code-switching. A per-connection `lang` replaces this list.
+		languageCodes: (process.env.GEMINI_LANGUAGE_CODES || '')
+			.split(',')
+			.map((s) => s.trim())
+			.filter(Boolean),
+		// Terms to bias the recognition to, comma-separated, so a term cannot contain a comma. The API
+		// takes up to 1000; the backend sends the first 1000.
+		customVocabulary: (process.env.GEMINI_CUSTOM_VOCABULARY || '')
+			.split(',')
+			.map((s) => s.trim())
+			.filter(Boolean),
+		// One Live API connection lasts at most 10 minutes. Replace it after this many ms, at the next
+		// pause in speech (or 60 s later in any case). 0 disables the timed rotation; a goAway from the
+		// server still replaces the connection.
+		rotateAfterMs: parseIntOrDefault(process.env.GEMINI_ROTATE_AFTER_MS, 480000),
 	},
 
 	// xAI configuration
