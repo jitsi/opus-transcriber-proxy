@@ -139,12 +139,24 @@ Single-agent status. Response `200` the agent object (as in `list`); `404` if un
 Exposed by `list`/`get` and emitted as webhooks.
 
 The transitions are reported through an **internal** route, `POST <base>/status`
-`{ conference, agentId, state, reason? }` (not part of the customer-facing surface; on JaaS the gateway
+`{ conference, agentId, state, reason?, code? }` (not part of the customer-facing surface; on JaaS the gateway
 never exposes it), by the two components that can see them. jicofo reports `connecting` when the synthetic
 endpoint allocation is submitted and `failed` when that allocation errors. The media relay (the opus proxy)
 reports the media leg: `active` when the agent's socket opens, `failed` when the dial to the agent endpoint
 fails (`endpoint refused: HTTP 401`, or `endpoint unreachable` with no further detail: what the relay's network
 answered stays in the relay's log), and `ended` when the agent sends `end`.
+A `failed` report from the relay also names the kind of failure in `code`, for a consumer to branch on while the
+`reason` stays wording: `endpoint_unavailable` (the agent endpoint could not be reached: its host has no address, or the
+dial failed), `invalid_config` (a dial config the relay cannot act on, see below) or `protocol_violation` (the agent
+broke the media contract).
+The code names the step at which the relay gave up, not every cause. `invalid_config` is a refusal made before any
+dial: the dial config itself, a port outside the relay's port list, a host outside its allowlist, or an address its host
+resolves to that the relay may not dial. `endpoint_unavailable` is
+a host with no address, a host the deployment denies and every dial that did not open: a host that does not answer, an endpoint that answers the
+handshake with an HTTP error (wrong credentials are a `401` or `403`, and nothing but the `reason`,
+`endpoint refused: HTTP <status>`, tells them from a host that is down), and an address the relay may not dial that
+shows only at connect time. The same private address is therefore `invalid_config` when the check before the dial finds
+it and `endpoint_unavailable` when the connection does.
 It finds the agent through the `conference` and `agentId` query parameters jicofo puts on the dial URL and
 is configured with the API's base URL and bearer (`AGENT_PROVISIONING_URL`, `AGENT_PROVISIONING_TOKEN`). On a sharded deployment the base URL is on the environment's signal-api host (the `/voice-agent` path kept) and `AGENT_PROVISIONING_ROUTING=haproxy` puts the tenant before the path and the room in `?room=`, spelled as jitsi-meet spells its own (decoded, lower-cased, form-encoded), so HAProxy delivers each call to the shard holding the room; a `404` for the room then means the call reached a shard without it. A client library does the same (`routing: 'haproxy'` in `@jitsi/voice-agent-client`). Because jicofo cannot mint ASAP tokens, the status route also accepts a deployment shared
 secret as the bearer (`voice_agent_status_secret` on the component / `jicofo.agent.status.token` on
@@ -174,10 +186,13 @@ plane POSTs lifecycle events so the customer backend need not poll `list`.
 { "event": "agent.connected", "agentId": "agent-support", "conference": "acme/room1",
   "sourceName": "agent-support-a0", "state": "active", "timestamp": "2026-09-25T14:00:00Z" }
 ```
-Event types (v1): `agent.connected`, `agent.ended`, `agent.failed` (with a short, stable `reason` such as `no bridge available`; bridge error detail stays in operator logs, and any internal address left in a reason is masked as `<internal>`). `agent.ended`
+Event types (v1): `agent.connected`, `agent.ended`, `agent.failed` (with a short `reason` such as `no bridge available`; bridge error detail stays in operator logs, and any internal address left in a reason is masked as `<internal>`). `agent.ended`
 fires for **both** a REST `dismiss` and the media-protocol `end` event, so teardown is observable
 regardless of who initiated it, and for each agent still in the meeting when it ends (`reason: room-destroyed`).
 A failed agent already had its terminal event and gets no `agent.ended`, even when it is dismissed or the meeting ends.
+`agent.failed` also carries `code` *(v1 addition)* when the reporter named the kind of failure:
+`endpoint_unavailable`, `invalid_config` or `protocol_violation` from the media relay, none yet from jicofo. Branch
+on the code, not on the wording of `reason`; more codes may follow, so treat one you do not know like a missing one.
 
 - **Signing:** `X-Agent-Signature: sha256=<hmac>` over the raw body, keyed by the per-tenant
   (OSS: per-deployment) webhook secret, so the customer can verify authenticity.

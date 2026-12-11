@@ -16,8 +16,8 @@
 
 /**
  * Tests for the /agent SSRF guard: private-range classification, host allowlist and denylist matching, the
- * port list, and the combined resolve-and-check for IP literals. (Hostname DNS resolution is exercised via
- * IP literals; the lookup is mocked, so a test can tell whether a host name was resolved at all.)
+ * port list, and the combined resolve-and-check, with the failure code of each refusal. (The lookup is mocked,
+ * so a test can tell whether a host name was resolved at all.)
  */
 
 import { describe, it, expect, vi } from 'vitest';
@@ -141,6 +141,7 @@ describe('endpointGuard.hostDenied', () => {
 
 describe('endpointGuard.endpointPortError', () => {
 	const error = (url: string, ports: number[]) => endpointPortError(new URL(url), ports);
+	const refused = (port: number) => ({ reason: `Agent endpoint port ${port} is not in the configured port list`, code: 'invalid_config' });
 
 	it('allows every port when the list is empty', () => {
 		expect(error('wss://bot.example.com/ws', [])).toBeNull();
@@ -151,27 +152,31 @@ describe('endpointGuard.endpointPortError', () => {
 	it('counts a URL without a port as 443', () => {
 		expect(error('wss://bot.example.com/ws', [ 443 ])).toBeNull();
 		expect(error('wss://bot.example.com:443/ws', [ 443 ])).toBeNull();
-		expect(error('wss://bot.example.com/ws', [ 8443 ])).toBe('Agent endpoint port 443 is not in the configured port list');
+		expect(error('wss://bot.example.com/ws', [ 8443 ])).toEqual(refused(443));
 	});
 
 	it('allows a listed port', () => {
 		expect(error('wss://bot.example.com:8443/ws', [ 443, 8443 ])).toBeNull();
 	});
 
-	it('refuses a port that is not listed, naming it', () => {
-		expect(error('wss://bot.example.com:6379/ws', [ 443, 8443 ])).toBe('Agent endpoint port 6379 is not in the configured port list');
-		expect(error('wss://bot.example.com:4430/ws', [ 443 ])).toMatch(/port 4430 /);
+	it('refuses a port that is not listed, naming it, as a config the relay may not dial', () => {
+		expect(error('wss://bot.example.com:6379/ws', [ 443, 8443 ])).toEqual(refused(6379));
+		expect(error('wss://bot.example.com:4430/ws', [ 443 ])).toEqual(refused(4430));
 	});
 
 	it('counts a ws:// URL without a port as 80, the port it connects to', () => {
-		expect(error('ws://bot.example.com/ws', [ 443 ])).toMatch(/port 80 /);
+		expect(error('ws://bot.example.com/ws', [ 443 ])).toEqual(refused(80));
 		expect(error('ws://bot.example.com/ws', [ 80 ])).toBeNull();
 	});
 });
 
 describe('endpointGuard.assertPublicEndpointHost', () => {
+	const NOT_ALLOWED = { reason: 'Agent endpoint host is not in the configured allowlist', code: 'invalid_config' };
+	const NON_PUBLIC = { reason: 'Agent endpoint resolves to a non-public address', code: 'invalid_config' };
+	const UNRESOLVED = { reason: 'Agent endpoint host could not be resolved', code: 'endpoint_unavailable' };
+
 	it('rejects an IP-literal endpoint in a private range', async () => {
-		expect(await assertPublicEndpointHost('169.254.169.254', [])).toMatch(/non-public/);
+		expect(await assertPublicEndpointHost('169.254.169.254', [])).toEqual(NON_PUBLIC);
 	});
 
 	it('accepts an IP-literal endpoint in a public range', async () => {
@@ -179,16 +184,38 @@ describe('endpointGuard.assertPublicEndpointHost', () => {
 	});
 
 	it('rejects a host outside the configured allowlist before resolving', async () => {
-		expect(await assertPublicEndpointHost('8.8.8.8', [ 'agents.example.com' ])).toMatch(/allowlist/);
+		expect(await assertPublicEndpointHost('8.8.8.8', [ 'agents.example.com' ])).toEqual(NOT_ALLOWED);
+		expect(await assertPublicEndpointHost('other.example.com', [ 'agents.example.com' ])).toEqual(NOT_ALLOWED);
+		expect(lookup).not.toHaveBeenCalled();
 	});
 
 	it('blocks a private IP by default but allows it when allowPrivate is set (dev opt-in)', async () => {
-		expect(await assertPublicEndpointHost('127.0.0.1', [])).toMatch(/non-public/);
+		expect(await assertPublicEndpointHost('127.0.0.1', [])).toEqual(NON_PUBLIC);
 		expect(await assertPublicEndpointHost('127.0.0.1', [], true)).toBeNull();
 	});
 
 	it('still enforces the allowlist even when allowPrivate is set', async () => {
-		expect(await assertPublicEndpointHost('10.0.0.5', [ 'agents.example.com' ], true)).toMatch(/allowlist/);
+		expect(await assertPublicEndpointHost('10.0.0.5', [ 'agents.example.com' ], true)).toEqual(NOT_ALLOWED);
+	});
+
+	it('accepts a host name that resolves to public addresses only', async () => {
+		vi.mocked(lookup).mockResolvedValue([ { address: '93.184.216.34', family: 4 }, { address: '2606:4700:4700::1111', family: 6 } ] as never);
+
+		expect(await assertPublicEndpointHost('agents.example.com', [])).toBeNull();
+	});
+
+	it('rejects a host name with a private address among those it resolves to, as a config the relay may not dial', async () => {
+		vi.mocked(lookup).mockResolvedValue([ { address: '93.184.216.34', family: 4 }, { address: '10.0.0.5', family: 4 } ] as never);
+
+		expect(await assertPublicEndpointHost('agents.example.com', [])).toEqual(NON_PUBLIC);
+	});
+
+	it('reports a host name that does not resolve, or resolves to no address, as an endpoint that is unavailable', async () => {
+		vi.mocked(lookup).mockRejectedValue(new Error('getaddrinfo ENOTFOUND agents.example.com'));
+		expect(await assertPublicEndpointHost('agents.example.com', [])).toEqual(UNRESOLVED);
+
+		vi.mocked(lookup).mockResolvedValue([] as never);
+		expect(await assertPublicEndpointHost('agents.example.com', [])).toEqual(UNRESOLVED);
 	});
 
 	it('resolves a host name that the allowlist accepts', async () => {

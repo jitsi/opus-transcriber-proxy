@@ -21,6 +21,15 @@ import https from 'node:https';
 /** The media-leg states the gateway reports; jicofo reports `connecting` and allocation failures itself. */
 export type AgentLifecycleState = 'active' | 'failed' | 'ended';
 
+/** Why the media leg failed, for a consumer to branch on: the reason sent with it is wording, free to change. */
+export type AgentFailureCode =
+	/** The agent's endpoint could not be reached: no address for its host, refused, unreachable, or closed before the handshake. A denied host reports this too. */
+	| 'endpoint_unavailable'
+	/** The agent's dial config is one the relay cannot act on, or names an endpoint the relay may not dial. */
+	| 'invalid_config'
+	/** The agent broke the media contract. */
+	| 'protocol_violation';
+
 /** What the provisioning API hands back for a dial: the customer endpoint and the opaque invite parameters. */
 export interface AgentDialConfig {
 	endpoint: { url: string; authorization?: string };
@@ -230,11 +239,14 @@ export class ProvisioningClient {
 		return { status: 'ok', config };
 	}
 
-	async report(conference: string, agentId: string, state: AgentLifecycleState, reason?: string): Promise<void> {
+	/** Reports the media leg's state. Only `failed` carries a code. */
+	report(conference: string, agentId: string, state: 'failed', reason?: string, code?: AgentFailureCode): Promise<void>;
+	report(conference: string, agentId: string, state: Exclude<AgentLifecycleState, 'failed'>, reason?: string): Promise<void>;
+	async report(conference: string, agentId: string, state: AgentLifecycleState, reason?: string, code?: AgentFailureCode): Promise<void> {
 		if (!this.enabled) {
 			return;
 		}
-		const body = JSON.stringify({ conference, agentId, state, ...(reason ? { reason } : {}) });
+		const body = JSON.stringify({ conference, agentId, state, ...(reason ? { reason } : {}), ...(code ? { code } : {}) });
 		const label = `agent ${agentId} in ${conference} (${state})`;
 		let path: string;
 		try {

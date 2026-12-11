@@ -16,6 +16,7 @@
 
 import { lookup } from 'node:dns/promises';
 import ipaddr from 'ipaddr.js';
+import type { AgentFailureCode } from './ProvisioningClient';
 
 /**
  * SSRF protection for the customer endpoint the /agent proxy dials out to. The endpoint URL comes from the
@@ -92,31 +93,42 @@ export function hostDenied(host: string, deniedHosts: string[]): boolean {
 	return hostAllowed(name, deniedHosts);
 }
 
+/** Why the guard refuses an endpoint: the wording for the report, and the kind of failure a consumer branches on. */
+export interface EndpointRefusal {
+	reason: string;
+	code: AgentFailureCode;
+}
+
 /**
  * Why an endpoint URL's port is refused, or null when it may be used.
  *
  * @param {URL} url - The endpoint URL; without a port it counts as its scheme's default (443 for wss).
  * @param {number[]} allowedPorts - The ports an endpoint may use; empty allows every port.
- * @returns {string | null}
+ * @returns {EndpointRefusal | null}
  */
-export function endpointPortError(url: URL, allowedPorts: number[]): string | null {
+export function endpointPortError(url: URL, allowedPorts: number[]): EndpointRefusal | null {
 	const port = url.port !== '' ? Number(url.port) : url.protocol === 'ws:' ? 80 : 443;
 
 	if (allowedPorts.length === 0 || allowedPorts.includes(port)) {
 		return null;
 	}
 
-	return `Agent endpoint port ${port} is not in the configured port list`;
+	return { reason: `Agent endpoint port ${port} is not in the configured port list`, code: 'invalid_config' };
 }
+
+const NOT_ALLOWED: EndpointRefusal = { reason: 'Agent endpoint host is not in the configured allowlist', code: 'invalid_config' };
+const NON_PUBLIC: EndpointRefusal = { reason: 'Agent endpoint resolves to a non-public address', code: 'invalid_config' };
+// About the endpoint, not its config: with the private-endpoint opt-in the same host fails at the dial.
+const UNRESOLVED: EndpointRefusal = { reason: 'Agent endpoint host could not be resolved', code: 'endpoint_unavailable' };
 
 export async function assertPublicEndpointHost(
 		host: string,
 		allowedHosts: string[],
-		allowPrivate = false): Promise<string | null> {
+		allowPrivate = false): Promise<EndpointRefusal | null> {
 	const lower = host.toLowerCase();
 
 	if (!hostAllowed(lower, allowedHosts)) {
-		return 'Agent endpoint host is not in the configured allowlist';
+		return NOT_ALLOWED;
 	}
 
 	if (allowPrivate) {
@@ -124,7 +136,7 @@ export async function assertPublicEndpointHost(
 	}
 
 	if (ipaddr.isValid(lower)) {
-		return isPrivateAddress(lower) ? 'Agent endpoint resolves to a non-public address' : null;
+		return isPrivateAddress(lower) ? NON_PUBLIC : null;
 	}
 
 	let addresses: Array<{ address: string; }>;
@@ -132,12 +144,12 @@ export async function assertPublicEndpointHost(
 	try {
 		addresses = await lookup(host, { all: true });
 	} catch {
-		return 'Agent endpoint host could not be resolved';
+		return UNRESOLVED;
 	}
 
-	if (addresses.length === 0 || addresses.some(a => isPrivateAddress(a.address))) {
-		return 'Agent endpoint resolves to a non-public address';
+	if (addresses.length === 0) {
+		return UNRESOLVED;
 	}
 
-	return null;
+	return addresses.some(a => isPrivateAddress(a.address)) ? NON_PUBLIC : null;
 }

@@ -219,6 +219,16 @@ describe('ProvisioningClient', () => {
 			expect(JSON.parse(calls[0].body!)).toEqual({ conference: 'room@muc', agentId: 'agent-1', state: 'failed', reason: 'endpoint refused: HTTP 401' });
 		});
 
+		it('names the kind of failure in code when it is given one', async () => {
+			const { c, calls } = client([]);
+			await c.report('room@muc', 'agent-1', 'failed', 'endpoint refused: HTTP 401', 'endpoint_unavailable');
+			await c.report('room@muc', 'agent-1', 'ended', 'agent ended');
+			expect(JSON.parse(calls[0].body!)).toEqual({
+				conference: 'room@muc', agentId: 'agent-1', state: 'failed', reason: 'endpoint refused: HTTP 401', code: 'endpoint_unavailable',
+			});
+			expect(JSON.parse(calls[1].body!)).toEqual({ conference: 'room@muc', agentId: 'agent-1', state: 'ended', reason: 'agent ended' });
+		});
+
 		it('retries a transport error or 5xx with backoff, and gives up after five attempts with the conference in the log', async () => {
 			const { c, request, logger, onReportGivenUp } = client([new Error('ECONNREFUSED'), { status: 503, body: '' }, { status: 502, body: '' }, { status: 503, body: '' }, { status: 503, body: '' }]);
 			await c.report('room@muc', 'agent-1', 'active');

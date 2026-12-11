@@ -15,7 +15,7 @@
  */
 
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { AgentLifecycleState, DialConfigResult, ProvisioningClient } from './agent/ProvisioningClient';
+import { AgentFailureCode, AgentLifecycleState, DialConfigResult, ProvisioningClient } from './agent/ProvisioningClient';
 import http from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { config, configWarnings, getAvailableProviders, getDefaultProvider, isValidProvider, isProviderAvailable, type Provider } from './config';
@@ -187,11 +187,12 @@ function failAgentPermanently(
 		ids: AgentIds,
 		reason: string,
 		report: boolean,
-		metricReason: 'config' | 'ssrf'): void {
+		metricReason: 'config' | 'ssrf',
+		code: AgentFailureCode = 'invalid_config'): void {
 	logger.warn(`Failing /agent connection for agent ${ids.agentId ?? '?'} permanently: ${reason}`);
 	getInstruments().agentDialFailuresTotal.add(1, { reason: metricReason });
 	if (report && ids.conference !== undefined && ids.agentId !== undefined) {
-		void provisioning().report(ids.conference, ids.agentId, 'failed', reason);
+		void provisioning().report(ids.conference, ids.agentId, 'failed', reason, code);
 	}
 	wss.handleUpgrade(request, socket, head, ws => {
 		ws.close(CLOSE_CODE_ENDPOINT_UNREACHABLE, closeReason(reason));
@@ -260,10 +261,10 @@ async function handleAgentUpgrade(
 	// host lists) before dialing out. The outbound agent checks the connected address again (filteringAgent).
 	const portError = endpointPortError(dialUrl, config.agent.allowedPorts);
 
-	// A denied host fails as an unreachable one does, and only where the port list and the allowlist would let it through.
+	// A denied host fails as an unreachable one does, code included, and only where the port list and the allowlist would let it through.
 	if (portError === null && hostAllowed(host, config.agent.allowedHosts) && hostDenied(host, config.agent.deniedHosts)) {
 		logger.warn(`Agent ${ids.agentId ?? '?'}: endpoint host is in AGENT_DENIED_HOSTS (host=${host})`);
-		failAgentPermanently(request, socket, head, ids, ENDPOINT_UNREACHABLE, true, 'ssrf');
+		failAgentPermanently(request, socket, head, ids, ENDPOINT_UNREACHABLE, true, 'ssrf', 'endpoint_unavailable');
 
 		return;
 	}
@@ -271,7 +272,7 @@ async function handleAgentUpgrade(
 	const ssrfError = portError ?? await assertPublicEndpointHost(host, config.agent.allowedHosts, config.agent.allowPrivateEndpoints);
 
 	if (ssrfError) {
-		failAgentPermanently(request, socket, head, ids, `${ssrfError} (host=${host})`, true, 'ssrf');
+		failAgentPermanently(request, socket, head, ids, `${ssrfError.reason} (host=${host})`, true, 'ssrf', ssrfError.code);
 
 		return;
 	}
@@ -354,10 +355,12 @@ function handleAgentConnection(ws: WebSocket, endpoint: AgentEndpoint) {
 	// The gateway is the only component that sees the customer leg, so it reports its lifecycle itself. Reports are
 	// chained, so a retried `active` cannot land after a quick `ended`.
 	let reports: Promise<void> = Promise.resolve();
-	agentSession.on('lifecycle', ({ state, reason }: { state: AgentLifecycleState; reason?: string }) => {
+	agentSession.on('lifecycle', ({ state, reason, code }: { state: AgentLifecycleState; reason?: string; code?: AgentFailureCode }) => {
 		const { conference, agentId } = endpoint;
 		if (conference !== undefined && agentId !== undefined) {
-			reports = reports.then(() => provisioning().report(conference, agentId, state, reason));
+			reports = reports.then(() => state === 'failed'
+				? provisioning().report(conference, agentId, state, reason, code)
+				: provisioning().report(conference, agentId, state, reason));
 		} else if (provisioning().enabled) {
 			logger.warn(`Agent lifecycle ${state} not reported: the dial URL carries no conference/agentId`);
 		}

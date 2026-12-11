@@ -265,8 +265,8 @@ A refused upgrade (HTTP 400) is reserved for transient failures on the gateway's
 unavailable, or answering with something that is not a dial config), which the bridge retries. Close reasons are cut to 123 bytes of UTF-8.
 
 The gateway also reports these transitions to the provisioning API (see `AGENT_REST_API.md`): `active` when
-the agent socket opens, `failed` with the reason above when the dial fails or the agent breaks the contract,
-`ended` on `end`.
+the agent socket opens, `failed` with the reason above and a `code` when the dial fails, the dial config cannot be
+acted on or the agent breaks the contract, `ended` on `end`.
 
 ### `ping` / `pong` (keepalive, either direction)
 ```json
