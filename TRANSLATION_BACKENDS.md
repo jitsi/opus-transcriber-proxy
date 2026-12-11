@@ -121,7 +121,7 @@ Everything else is provider-neutral and lives in `TranslatorConnection` and `Tra
 - RTP timing from the `RtpTimestamper`
 - Audio levels for the bridge's ssrc-audio-level extension
 - Usage reporting from the participant's audio actually appended to the provider
-- Silence after a source stops sending: when a participant mutes, the bridge sends no more frames, and neither provider finishes a phrase until it hears the pause after it. The proxy appends up to 1 s of silence once frames have stopped for 200 ms, so the translation of the last words comes out then and not at the unmute. The silence is not reported as usage; OpenAI bills it as input audio, at most 1 s per stop
+- Silence after a source stops sending: when a participant mutes, the bridge sends no more frames, and neither provider finishes a phrase until it hears the pause after it. The proxy appends up to 1 s of silence once frames have stopped for 500 ms, so the translation of the last words comes out then and not at the unmute. The silence is not reported as usage; the provider takes it as input audio (OpenAI charges for it), at most 1 s each time a source stops for over 500 ms. A source sending Opus DTX keeps sending a frame about every 400 ms, so its pauses are not filled
 - Reopening a direction whose session went away on the source's next media frame, paced after a failure or a session the provider dropped before it was usable (within 10 s of creation and under 2 s of audio); the pacing is cleared once a session has carried 2 s of audio
 
 ### Close Reasons

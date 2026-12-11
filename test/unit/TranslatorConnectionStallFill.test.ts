@@ -55,7 +55,10 @@ function makeFakeWebSocket(url: string, options?: OutboundWebSocketOptions): Fak
 	};
 }
 
-function makeHarness(configOverrides: Record<string, unknown> = {}): { runtime: TranslationRuntime; sockets: FakeWs[] } {
+function makeHarness(
+	configOverrides: Record<string, unknown> = {},
+	decoderReady: Promise<void> = Promise.resolve(),
+): { runtime: TranslationRuntime; sockets: FakeWs[] } {
 	const sockets: FakeWs[] = [];
 	const runtime: TranslationRuntime = {
 		logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -83,9 +86,9 @@ function makeHarness(configOverrides: Record<string, unknown> = {}): { runtime: 
 		},
 		createOpusDecoder: () =>
 			({
-				ready: Promise.resolve(),
-				// One 20 ms frame of 24 kHz PCM per Opus frame.
-				decodeFrame: () => ({ audioData: new Uint8Array(960), samplesDecoded: 480, sampleRate: 24000, channels: 1, errors: [] }),
+				ready: decoderReady,
+				// One 20 ms frame of 24 kHz PCM per Opus frame, non-zero so it can be told from appended silence.
+				decodeFrame: () => ({ audioData: new Uint8Array(960).fill(1), samplesDecoded: 480, sampleRate: 24000, channels: 1, errors: [] }),
 				conceal: () => ({ audioData: new Uint8Array(0), samplesDecoded: 0, sampleRate: 24000, channels: 1, errors: [] }),
 				reset: () => {},
 				free: () => {},
@@ -112,20 +115,31 @@ const sessionUpdated = () => JSON.stringify({ type: 'session.updated', session: 
 
 const TAG = '55555555-a0';
 
-/** PCM byte length of every append sent so far (session.update excluded). */
-function appendSizes(ws: FakeWs): number[] {
+interface Append {
+	bytes: number;
+	silent: boolean;
+}
+
+/** Every append sent so far (session.update excluded): its PCM byte length and whether it is all zeros. */
+function appends(ws: FakeWs): Append[] {
 	return ws.send.mock.calls
 		.map((c) => JSON.parse(c[0] as string))
 		.filter((m) => m.type === 'session.input_audio_buffer.append')
-		.map((m) => Buffer.from(m.audio, 'base64').length);
-}
-
-function allZero(ws: FakeWs, index: number): boolean {
-	const appends = ws.send.mock.calls.map((c) => JSON.parse(c[0] as string)).filter((m) => m.type === 'session.input_audio_buffer.append');
-	return Buffer.from(appends[index].audio, 'base64').every((b) => b === 0);
+		.map((m) => {
+			const pcm = Buffer.from(m.audio, 'base64');
+			return { bytes: pcm.length, silent: pcm.every((b) => b === 0) };
+		});
 }
 
 const BYTES_PER_MS = 48; // 24 kHz, 16-bit mono
+const FRAME: Append = { bytes: 960, silent: false };
+const silence = (ms: number): Append => ({ bytes: ms * BYTES_PER_MS, silent: true });
+/** Milliseconds of silence appended so far. */
+const silenceMs = (ws: FakeWs) =>
+	appends(ws)
+		.filter((a) => a.silent)
+		.reduce((sum, a) => sum + a.bytes, 0) / BYTES_PER_MS;
+const frameCount = (ws: FakeWs) => appends(ws).filter((a) => !a.silent).length;
 
 describe('TranslatorConnection input stall fill', () => {
 	beforeEach(() => vi.useFakeTimers());
@@ -134,15 +148,18 @@ describe('TranslatorConnection input stall fill', () => {
 		vi.restoreAllMocks();
 	});
 
-	async function open(options: Record<string, unknown> = {}, connected = true) {
-		const { runtime, sockets } = makeHarness({ idleCloseMs: 0 });
+	async function open(
+		options: Record<string, unknown> = {},
+		{ connected = true, config = {}, decoderReady }: { connected?: boolean; config?: Record<string, unknown>; decoderReady?: Promise<void> } = {},
+	) {
+		const { runtime, sockets } = makeHarness({ idleCloseMs: 0, ...config }, decoderReady);
 		const conn = new TranslatorConnection(TAG, { targetLanguage: 'nl', provider: 'xai', ...options }, runtime);
 		await flushMicrotasks();
 		const ws = sockets[0];
 		ws.fireOpen();
 		ws.fireMessage(sessionCreated());
 		if (connected) ws.fireMessage(sessionUpdated());
-		return { conn, ws };
+		return { conn, ws, runtime };
 	}
 
 	/** Send `count` frames 20 ms apart, starting at chunk `from`. */
@@ -156,51 +173,108 @@ describe('TranslatorConnection input stall fill', () => {
 	it('appends nothing extra while frames keep arriving', async () => {
 		const { conn, ws } = await open();
 		await speak(conn, 1, 100); // 2 s of continuous audio
-		expect(appendSizes(ws)).toEqual(new Array(100).fill(960));
+		expect(appends(ws)).toEqual(new Array(100).fill(FRAME));
 	});
 
 	it('appends nothing before the first frame', async () => {
 		const { ws } = await open();
 		await vi.advanceTimersByTimeAsync(5000);
-		expect(appendSizes(ws)).toEqual([]);
+		expect(appends(ws)).toEqual([]);
 	});
 
 	it('fills a stall with silence in step with the clock, up to one second', async () => {
 		const { conn, ws } = await open();
 		conn.handleMediaEvent(mediaEvent(TAG, 1));
-		await vi.advanceTimersByTimeAsync(199);
-		expect(appendSizes(ws)).toEqual([960]); // not yet a stall
+		await vi.advanceTimersByTimeAsync(499);
+		expect(appends(ws)).toEqual([FRAME]); // not yet a stall
 
 		await vi.advanceTimersByTimeAsync(1);
-		// The 200 ms that passed since the frame, at once.
-		expect(appendSizes(ws)).toEqual([960, 200 * BYTES_PER_MS]);
-		expect(allZero(ws, 1)).toBe(true);
+		// What real time has put after the frame's own 20 ms, at once.
+		expect(appends(ws)).toEqual([FRAME, silence(480)]);
 
 		await vi.advanceTimersByTimeAsync(100);
-		expect(appendSizes(ws)).toEqual([960, 200 * BYTES_PER_MS, 100 * BYTES_PER_MS]);
+		expect(appends(ws)).toEqual([FRAME, silence(480), silence(100)]);
 
 		// The budget ends the fill: one second in all, however long the mute lasts.
 		await vi.advanceTimersByTimeAsync(60_000);
-		const silence = appendSizes(ws).slice(1);
-		expect(silence.reduce((a, b) => a + b, 0)).toBe(1000 * BYTES_PER_MS);
+		expect(silenceMs(ws)).toBe(1000);
 		expect(vi.getTimerCount()).toBe(0);
 	});
 
-	it('gives a short stall only the silence it lasted, and a later stall a fresh budget', async () => {
+	it('takes a stall to start half a second after the last frame, however long the speech before it', async () => {
 		const { conn, ws } = await open();
-		conn.handleMediaEvent(mediaEvent(TAG, 1));
-		await vi.advanceTimersByTimeAsync(300); // stalled 300 ms, then the source resumes
-		await speak(conn, 2, 50);
-		const afterFirst = appendSizes(ws);
-		expect(afterFirst.filter((n) => n !== 960).reduce((a, b) => a + b, 0)).toBe(300 * BYTES_PER_MS);
-
-		await vi.advanceTimersByTimeAsync(10_000); // the mute
-		const silence = appendSizes(ws).slice(afterFirst.length);
-		// The last frame was 20 ms before the mute began in this clock; a full second follows it.
-		expect(silence.reduce((a, b) => a + b, 0)).toBe(1000 * BYTES_PER_MS);
+		await speak(conn, 1, 50); // the last frame 20 ms ago
+		await vi.advanceTimersByTimeAsync(479);
+		expect(silenceMs(ws)).toBe(0);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(silenceMs(ws)).toBe(480);
 	});
 
-	it('does not bill the silence', async () => {
+	it('gives a short stall no more silence than it lasted, and a later stall a fresh budget', async () => {
+		const { conn, ws } = await open();
+		conn.handleMediaEvent(mediaEvent(TAG, 1));
+		await vi.advanceTimersByTimeAsync(600); // stalled 600 ms, then the source resumes
+		await speak(conn, 2, 50);
+		expect(silenceMs(ws)).toBe(580); // the 600 ms less the frame's own 20
+		expect(appends(ws).slice(0, 3)).toEqual([FRAME, silence(480), silence(100)]);
+
+		await vi.advanceTimersByTimeAsync(10_000); // the mute
+		expect(silenceMs(ws)).toBe(580 + 1000);
+		expect(frameCount(ws)).toBe(51);
+	});
+
+	it('fills a second mute after one that spent the whole budget', async () => {
+		const { conn, ws } = await open();
+		conn.handleMediaEvent(mediaEvent(TAG, 1));
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(silenceMs(ws)).toBe(1000);
+		expect(vi.getTimerCount()).toBe(0);
+
+		conn.handleMediaEvent(mediaEvent(TAG, 2)); // unmuted for a moment
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(silenceMs(ws)).toBe(2000);
+	});
+
+	it('does not take a repeated packet for the source resuming', async () => {
+		const { conn, ws } = await open();
+		await speak(conn, 1, 5);
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(silenceMs(ws)).toBe(1000);
+
+		conn.handleMediaEvent(mediaEvent(TAG, 3)); // an old packet again: discarded, and no new budget
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(frameCount(ws)).toBe(5);
+		expect(silenceMs(ws)).toBe(1000);
+	});
+
+	it('leaves a source that sends a frame every 400 ms (Opus DTX) alone', async () => {
+		const reports: number[] = [];
+		const { conn, ws } = await open({ onUsageReport: (seconds: number) => reports.push(seconds) });
+		for (let i = 0; i < 10; i++) {
+			conn.handleMediaEvent(mediaEvent(TAG, 1 + i));
+			await vi.advanceTimersByTimeAsync(400);
+		}
+		expect(appends(ws)).toEqual(new Array(10).fill(FRAME));
+
+		await vi.advanceTimersByTimeAsync(5000); // and then it stops
+		expect(silenceMs(ws)).toBe(1000);
+		conn.close();
+		expect(reports.reduce((a, b) => a + b, 0)).toBeCloseTo(0.2, 5);
+	});
+
+	it('appends whole frames only, and carries the remainder into the next fill', async () => {
+		const { conn, ws } = await open();
+		conn.handleMediaEvent(mediaEvent(TAG, 1));
+		vi.setSystemTime(Date.now() + 50); // the clock is 50 ms on when the check runs
+		await vi.advanceTimersByTimeAsync(500);
+		expect(appends(ws)).toEqual([FRAME, silence(520)]); // 530 ms uncovered
+		await vi.advanceTimersByTimeAsync(100);
+		expect(appends(ws)).toEqual([FRAME, silence(520), silence(100)]); // 110 ms uncovered
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(silenceMs(ws)).toBe(1000);
+	});
+
+	it('does not report the silence as usage', async () => {
 		const reports: number[] = [];
 		const { conn } = await open({ onUsageReport: (seconds: number) => reports.push(seconds) });
 		await speak(conn, 1, 50); // 1 s of audio
@@ -209,24 +283,108 @@ describe('TranslatorConnection input stall fill', () => {
 		expect(reports.reduce((a, b) => a + b, 0)).toBeCloseTo(1, 5);
 	});
 
+	it('does not count the silence toward the session being usable', async () => {
+		const { conn } = await open();
+		const usable = vi.fn();
+		conn.onSessionUsable = usable;
+		// 0.8 s of speech and 4 s of silence appended: over the 2 s mark only if the silence counted.
+		for (let i = 0; i < 4; i++) {
+			await speak(conn, 1 + i * 10, 10);
+			await vi.advanceTimersByTimeAsync(3000);
+		}
+		expect(usable).not.toHaveBeenCalled();
+	});
+
 	it('holds the fill until the session is ready, then sends it after the buffered audio', async () => {
-		const { conn, ws } = await open({}, false);
+		const { conn, ws } = await open({}, { connected: false });
 		conn.handleMediaEvent(mediaEvent(TAG, 1));
 		await vi.advanceTimersByTimeAsync(3000); // stalled during the handshake
-		expect(appendSizes(ws)).toEqual([]);
+		expect(appends(ws)).toEqual([]);
 
 		ws.fireMessage(sessionUpdated());
-		expect(appendSizes(ws)).toEqual([960]);
+		expect(appends(ws)).toEqual([FRAME]);
 		await vi.advanceTimersByTimeAsync(100);
-		expect(appendSizes(ws)).toEqual([960, 1000 * BYTES_PER_MS]);
+		expect(appends(ws)).toEqual([FRAME, silence(1000)]);
+	});
+
+	it('holds the fill while frames wait for the decoder, so the silence follows the speech', async () => {
+		let decoderIsReady!: () => void;
+		const decoderReady = new Promise<void>((resolve) => (decoderIsReady = resolve));
+		const { conn, ws } = await open({}, { decoderReady });
+		await speak(conn, 1, 5);
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(appends(ws)).toEqual([]);
+
+		decoderIsReady();
+		await flushMicrotasks();
+		await vi.advanceTimersByTimeAsync(100);
+		expect(appends(ws)).toEqual([...new Array(5).fill(FRAME), silence(1000)]);
+	});
+
+	it('fills a stall on OpenAI, after audio that arrived before the socket opened', async () => {
+		const { runtime, sockets } = makeHarness({ idleCloseMs: 0, provider: 'openai', openaiApiKey: 'k' });
+		const conn = new TranslatorConnection(TAG, { targetLanguage: 'nl', provider: 'openai' }, runtime);
+		await flushMicrotasks();
+		conn.handleMediaEvent(mediaEvent(TAG, 1));
+		await vi.advanceTimersByTimeAsync(100);
+		sockets[0].fireOpen();
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(appends(sockets[0])[0]).toEqual(FRAME);
+		expect(frameCount(sockets[0])).toBe(1);
+		expect(silenceMs(sockets[0])).toBe(1000);
+	});
+
+	it('gives the stall up, with one warning, when the append fails', async () => {
+		const { conn, ws, runtime } = await open();
+		conn.handleMediaEvent(mediaEvent(TAG, 1));
+		const sent = ws.send.mock.calls.length;
+		ws.send.mockImplementation(() => {
+			throw new Error('socket gone');
+		});
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(ws.send.mock.calls.length).toBe(sent + 1); // one attempt, not one per step
+		expect(runtime.logger.warn).toHaveBeenCalledTimes(1);
+		expect(runtime.logger.warn).toHaveBeenCalledWith(expect.stringMatching(/Stopped appending silence/));
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('does not keep an idle direction open: the idle close still counts from the last frame', async () => {
+		const { conn, ws } = await open({}, { config: { idleCloseMs: 2000 } });
+		const closed = vi.fn();
+		conn.onClosed = closed;
+		conn.handleMediaEvent(mediaEvent(TAG, 1));
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(silenceMs(ws)).toBe(1000);
+		expect(closed).toHaveBeenCalledWith(TAG, 'idle');
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('stops when the provider closes in the middle of a fill', async () => {
+		const { conn, ws } = await open();
+		const closed = vi.fn();
+		conn.onClosed = closed;
+		conn.handleMediaEvent(mediaEvent(TAG, 1));
+		await vi.advanceTimersByTimeAsync(700);
+		expect(silenceMs(ws)).toBe(680);
+		const sent = ws.send.mock.calls.length;
+
+		ws.fireClose(1006);
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(ws.send.mock.calls.length).toBe(sent);
+		expect(closed).toHaveBeenCalledTimes(1);
+		expect(vi.getTimerCount()).toBe(0);
 	});
 
 	it('stops with the connection', async () => {
 		const { conn, ws } = await open();
 		conn.handleMediaEvent(mediaEvent(TAG, 1));
+		await vi.advanceTimersByTimeAsync(700);
+		const sent = ws.send.mock.calls.length;
 		conn.close();
 		await vi.advanceTimersByTimeAsync(5000);
-		expect(appendSizes(ws)).toEqual([960]);
+		// session.close may follow; no append does.
+		expect(appends(ws).length).toBe(4);
+		expect(ws.send.mock.calls.length).toBeLessThanOrEqual(sent + 1);
 		expect(vi.getTimerCount()).toBe(0);
 	});
 });
