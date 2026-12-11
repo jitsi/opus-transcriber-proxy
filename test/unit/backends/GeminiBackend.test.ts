@@ -566,6 +566,27 @@ describe('GeminiBackend', () => {
 			expect(onClosed).not.toHaveBeenCalled();
 		});
 
+		it('after an urgent rotation completes, a later retry waits for a pause again', async () => {
+			const { ws: first } = await connected();
+			first.simulateMessage(JSON.stringify({ goAway: { timeLeft: '10s' } }));
+			await flush();
+			mockWsManager.mockWs.simulateClose(1011, 'busy');
+			await vi.advanceTimersByTimeAsync(5_000);
+			const third = await confirmSetup();
+
+			third.simulateMessage(activity('ACTIVITY_START'));
+			await vi.advanceTimersByTimeAsync(ROTATE);
+			expect(mockWsManager.mockWs).toBe(third); // speech: no rotation at the soft limit
+			third.simulateMessage(activity('ACTIVITY_END'));
+			await flush();
+			const fourth = mockWsManager.mockWs;
+			expect(fourth).not.toBe(third);
+			fourth.simulateClose(1011, 'busy');
+			third.simulateMessage(activity('ACTIVITY_START'));
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(mockWsManager.mockWs).toBe(fourth); // no retry during speech
+		});
+
 		it('waits for a pause in speech before it retries, until the hard deadline', async () => {
 			const { ws: first } = await connected();
 			await vi.advanceTimersByTimeAsync(ROTATE);
