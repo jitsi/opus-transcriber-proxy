@@ -801,8 +801,6 @@ export class OutgoingConnection {
 
 			if (backendType === 'openai' || backendType === 'openai_custom') {
 				basePrompt = config.openai.transcriptionPrompt || '';
-			} else if (backendType === 'gemini') {
-				basePrompt = config.gemini.transcriptionPrompt || '';
 			}
 
 			// Construct the full prompt with base + context header + history

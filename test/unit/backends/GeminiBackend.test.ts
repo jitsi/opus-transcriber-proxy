@@ -15,17 +15,17 @@
  */
 
 /**
- * Tests for GeminiBackend module
+ * Tests for GeminiBackend (gemini-transcribe-live-1 over the Live API).
+ * The server messages in these tests have the shapes that the live API sent on 2026-12-10.
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { GeminiBackend } from '../../../src/backends/GeminiBackend';
 import logger from '../../../src/logger';
-import { mockGlobalWebSocket, MockWebSocket, type MockWebSocketInstance } from '../../helpers/websocket-mock';
-import type { BackendConfig } from '../../../src/backends/TranscriptionBackend';
+import { config } from '../../../src/config';
+import { mockGlobalWebSocket, type MockWebSocketInstance } from '../../helpers/websocket-mock';
 import type { TranscriptionMessage } from '../../../src/transcriberproxy';
 
-// Mock logger
 vi.mock('../../../src/logger', () => ({
 	default: {
 		info: vi.fn(),
@@ -35,632 +35,509 @@ vi.mock('../../../src/logger', () => ({
 	},
 }));
 
-// Mock metrics
 vi.mock('../../../src/metrics', () => ({
 	writeMetric: vi.fn(),
 }));
 
-// Mock config
 vi.mock('../../../src/config', () => ({
 	config: {
 		gemini: {
 			apiKey: 'test-gemini-key',
-			model: 'gemini-2.0-flash-exp',
+			model: 'gemini-transcribe-live-1',
+			languageCodes: [] as string[],
+			customVocabulary: [] as string[],
+			rotateAfterMs: 480_000,
 		},
 	},
 }));
+
+const ROTATE = 480_000;
+
+const interim = (text: string) => JSON.stringify({ serverContent: { interimInputTranscription: { text } } });
+const final = (text: string, languageCode = 'en') => JSON.stringify({ serverContent: { inputTranscription: { text, languageCode } } });
+const activity = (type: 'ACTIVITY_START' | 'ACTIVITY_END') =>
+	JSON.stringify({ serverContent: {}, voiceActivity: { type, audioOffset: '1s' } });
 
 describe('GeminiBackend', () => {
 	let mockWsManager: { mockWs: MockWebSocketInstance; unmock: () => void };
 
 	beforeEach(() => {
 		vi.clearAllMocks();
+		vi.useFakeTimers();
 		mockWsManager = mockGlobalWebSocket();
+		config.gemini.languageCodes = [];
+		config.gemini.customVocabulary = [];
+		config.gemini.rotateAfterMs = ROTATE;
 	});
 
 	afterEach(() => {
 		mockWsManager.unmock();
+		vi.useRealTimers();
 	});
 
-	describe('Constructor', () => {
-		it('should initialize with tag and participantInfo', () => {
-			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
+	/** Lets the async message handler run. */
+	const flush = () => vi.advanceTimersByTimeAsync(0);
 
-			expect(backend).toBeDefined();
-			expect(backend.getStatus()).toBe('pending');
-		});
-	});
+	async function connected(language?: string) {
+		const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
+		const onInterim = vi.fn<(m: TranscriptionMessage) => void>();
+		const onFinal = vi.fn<(m: TranscriptionMessage) => void>();
+		const onClosed = vi.fn();
+		backend.onInterimTranscription = onInterim;
+		backend.onCompleteTranscription = onFinal;
+		backend.onClosed = onClosed;
+		const p = backend.connect({ language });
+		const ws = mockWsManager.mockWs;
+		ws.simulateOpen();
+		ws.simulateMessage(JSON.stringify({ setupComplete: {} }));
+		await p;
+		ws.clearSentMessages();
+		return { backend, ws, onInterim, onFinal, onClosed };
+	}
+
+	const sent = (ws: MockWebSocketInstance) => ws.getSentMessages().map((m) => JSON.parse(m));
+
+	/** Opens the newest mock connection and confirms its setup. */
+	async function confirmSetup(): Promise<MockWebSocketInstance> {
+		const ws = mockWsManager.mockWs;
+		ws.simulateOpen();
+		ws.simulateMessage(JSON.stringify({ setupComplete: {} }));
+		await flush();
+		ws.clearSentMessages();
+		return ws;
+	}
 
 	describe('connect', () => {
-		it('should connect to Gemini WebSocket with API key in URL', async () => {
+		it('sends a transcription setup for gemini-transcribe-live-1, with automatic language detection', async () => {
 			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
-			const config: BackendConfig = {
-				model: 'gemini-2.0-flash-exp',
-				language: undefined,
-				prompt: undefined,
-			};
+			const p = backend.connect({});
+			const ws = mockWsManager.mockWs;
+			ws.simulateOpen();
 
-			const connectPromise = backend.connect(config);
-			mockWsManager.mockWs.simulateOpen();
+			expect(ws.url).toContain('wss://generativelanguage.googleapis.com/ws/');
+			expect(ws.url).toContain('key=test-gemini-key');
+			expect(sent(ws)).toEqual([
+				{
+					setup: {
+						model: 'models/gemini-transcribe-live-1',
+						generationConfig: { responseModalities: ['TEXT'] },
+						inputAudioTranscription: {},
+					},
+				},
+			]);
+			expect(backend.getStatus()).toBe('pending');
 
-			// Send setupComplete message
-			mockWsManager.mockWs.simulateMessage(JSON.stringify({ setupComplete: {} }));
-
-			await connectPromise;
-
-			expect(mockWsManager.mockWs.url).toContain('wss://generativelanguage.googleapis.com/ws/');
-			expect(mockWsManager.mockWs.url).toContain('key=test-gemini-key');
+			ws.simulateMessage(JSON.stringify({ setupComplete: {} }));
+			await p;
+			expect(backend.getStatus()).toBe('connected');
 		});
 
-		it('should keep the API key out of the logs', async () => {
-			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
-			const connectPromise = backend.connect({ model: 'gemini-2.0-flash-exp', language: undefined, prompt: undefined });
+		it('passes the per-connection language, else the configured codes, and the custom vocabulary', async () => {
+			config.gemini.languageCodes = ['en-US', 'bg-BG'];
+			config.gemini.customVocabulary = ['Jitsi', 'jicofo'];
 
+			const a = new GeminiBackend('a', { id: 'p' });
+			void a.connect({});
 			mockWsManager.mockWs.simulateOpen();
-			mockWsManager.mockWs.simulateMessage(JSON.stringify({ setupComplete: {} }));
-			await connectPromise;
+			expect(sent(mockWsManager.mockWs)[0].setup.inputAudioTranscription).toEqual({
+				languageCodes: ['en-US', 'bg-BG'],
+				customVocabulary: ['Jitsi', 'jicofo'],
+			});
+			a.close();
 
+			const b = new GeminiBackend('b', { id: 'p' });
+			void b.connect({ language: 'bg-BG' });
+			mockWsManager.mockWs.simulateOpen();
+			expect(sent(mockWsManager.mockWs)[0].setup.inputAudioTranscription.languageCodes).toEqual(['bg-BG']);
+			b.close();
+		});
+
+		it('keeps the API key out of the logs', async () => {
+			await connected();
 			const logged = [logger.debug, logger.info, logger.warn, logger.error].flatMap((fn) => vi.mocked(fn).mock.calls.flat().map(String));
-
-			expect(logged.some((line) => line.includes('Opening Gemini WebSocket'))).toBe(true);
 			expect(logged.join('\n')).not.toContain('test-gemini-key');
 		});
 
-		it('should send setup message on open', async () => {
+		it('rejects when the server closes the connection before setupComplete', async () => {
 			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
-			const config: BackendConfig = {
-				model: 'gemini-2.0-flash-exp',
-				language: undefined,
-				prompt: 'Custom transcription prompt',
-			};
-
-			const connectPromise = backend.connect(config);
+			const p = backend.connect({});
 			mockWsManager.mockWs.simulateOpen();
-
-			const sentMessages = mockWsManager.mockWs.getSentMessages();
-			expect(sentMessages.length).toBe(1);
-
-			const setupMessage = JSON.parse(sentMessages[0]);
-			expect(setupMessage.setup).toBeDefined();
-			expect(setupMessage.setup.model).toBe('models/gemini-2.0-flash-exp');
-			expect(setupMessage.setup.system_instruction.parts[0].text).toContain('Custom transcription prompt');
-			expect(setupMessage.setup.generation_config.response_modalities).toEqual(['TEXT']);
-
-			// Send setupComplete to resolve connect
-			mockWsManager.mockWs.simulateMessage(JSON.stringify({ setupComplete: {} }));
-			await connectPromise;
+			mockWsManager.mockWs.simulateClose(1008, 'models/x is not found');
+			await expect(p).rejects.toThrow(/closed during setup.*1008/);
+			expect(backend.getStatus()).toBe('failed');
 		});
 
-		it('should include language in system instruction', async () => {
+		it('rejects on an API error frame during setup', async () => {
 			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
-			const config: BackendConfig = {
-				model: 'gemini-2.0-flash-exp',
-				language: 'es',
-				prompt: 'Transcribe this',
-			};
-
-			const connectPromise = backend.connect(config);
-			mockWsManager.mockWs.simulateOpen();
-
-			const sentMessages = mockWsManager.mockWs.getSentMessages();
-			const setupMessage = JSON.parse(sentMessages[0]);
-			expect(setupMessage.setup.system_instruction.parts[0].text).toContain('The audio is in es');
-
-			// Send setupComplete to resolve connect
-			mockWsManager.mockWs.simulateMessage(JSON.stringify({ setupComplete: {} }));
-			await connectPromise;
+			const p = backend.connect({});
+			const ws = mockWsManager.mockWs;
+			ws.simulateOpen();
+			ws.simulateMessage(JSON.stringify({ error: { code: 400, message: 'Invalid model' } }));
+			await expect(p).rejects.toThrow('Invalid model');
+			expect(backend.getStatus()).toBe('failed');
+			await flush();
+			expect(ws.readyState).toBe(3);
 		});
 
-		it('should wait for setupComplete before resolving', async () => {
+		it('rejects when the setup is not confirmed within 10 s', async () => {
 			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
-			const config: BackendConfig = {
-				model: 'gemini-2.0-flash-exp',
-				language: undefined,
-				prompt: undefined,
-			};
-
-			const connectPromise = backend.connect(config);
-			mockWsManager.mockWs.simulateOpen();
-
-			// Status should still be pending
-			expect(backend.getStatus()).toBe('pending');
-
-			// Send setupComplete
-			mockWsManager.mockWs.simulateMessage(JSON.stringify({ setupComplete: {} }));
-
-			await connectPromise;
-
-			// Now status should be connected
-			expect(backend.getStatus()).toBe('connected');
+			const p = backend.connect({});
+			const rejected = expect(p).rejects.toThrow(/not confirmed within 10000 ms/);
+			const ws = mockWsManager.mockWs;
+			ws.simulateOpen();
+			await vi.advanceTimersByTimeAsync(10_000);
+			await rejected;
+			await vi.advanceTimersByTimeAsync(1); // the mock fires its close event on the next turn
+			expect(backend.getStatus()).toBe('failed');
+			expect(ws.readyState).toBe(3);
 		});
 
-		it('should set status to connected after setupComplete', async () => {
+		it('rejects when close() runs during the setup', async () => {
 			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
-			const config: BackendConfig = {
-				model: 'gemini-2.0-flash-exp',
-				language: undefined,
-				prompt: undefined,
-			};
-
-			expect(backend.getStatus()).toBe('pending');
-
-			const connectPromise = backend.connect(config);
+			const p = backend.connect({});
 			mockWsManager.mockWs.simulateOpen();
-
-			expect(backend.getStatus()).toBe('pending'); // Still pending after open
-
-			mockWsManager.mockWs.simulateMessage(JSON.stringify({ setupComplete: {} }));
-
-			await connectPromise;
-
-			expect(backend.getStatus()).toBe('connected');
-		});
-
-		it('should reject on WebSocket error', async () => {
-			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
-			const config: BackendConfig = {
-				model: 'gemini-2.0-flash-exp',
-				language: undefined,
-				prompt: undefined,
-			};
-
-			const connectPromise = backend.connect(config);
-			mockWsManager.mockWs.simulateError(new Error('Connection failed'));
-
-			await expect(connectPromise).rejects.toThrow('Connection failed');
+			const rejected = expect(p).rejects.toThrow(/closed during setup/);
+			backend.close();
+			await flush();
+			await rejected;
 			expect(backend.getStatus()).toBe('closed');
 		});
 
-		it('should call onError callback on WebSocket error', async () => {
-			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
-			const onErrorSpy = vi.fn();
-			backend.onError = onErrorSpy;
-
-			const config: BackendConfig = {
-				model: 'gemini-2.0-flash-exp',
-				language: undefined,
-				prompt: undefined,
-			};
-
-			const connectPromise = backend.connect(config);
-			mockWsManager.mockWs.simulateError(new Error('Connection failed'));
-
-			await expect(connectPromise).rejects.toThrow();
-			expect(onErrorSpy).toHaveBeenCalledWith('websocket_error', 'WebSocket connection error');
-		});
-
-		it('should call onClosed callback on WebSocket close', async () => {
-			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
-			const onClosedSpy = vi.fn();
-			backend.onClosed = onClosedSpy;
-
-			const config: BackendConfig = {
-				model: 'gemini-2.0-flash-exp',
-				language: undefined,
-				prompt: undefined,
-			};
-
-			const connectPromise = backend.connect(config);
-			mockWsManager.mockWs.simulateOpen();
-			mockWsManager.mockWs.simulateMessage(JSON.stringify({ setupComplete: {} }));
-			await connectPromise;
-
-			mockWsManager.mockWs.simulateClose(1000, 'Normal closure', true);
-
-			expect(onClosedSpy).toHaveBeenCalled();
-			expect(backend.getStatus()).toBe('closed');
-		});
-
-		it('should reject with API error during setup', async () => {
-			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
-			const config: BackendConfig = {
-				model: 'gemini-2.0-flash-exp',
-				language: undefined,
-				prompt: undefined,
-			};
-
-			const connectPromise = backend.connect(config);
-			mockWsManager.mockWs.simulateOpen();
-
-			// Simulate API error before setupComplete
-			mockWsManager.mockWs.simulateMessage(
-				JSON.stringify({
-					error: {
-						message: 'Invalid API key',
-					},
-				}),
-			);
-
-			await expect(connectPromise).rejects.toThrow('Invalid API key');
+		it('throws when no API key is configured', async () => {
+			config.gemini.apiKey = '';
+			try {
+				await expect(new GeminiBackend('test-tag', { id: 'p' }).connect({})).rejects.toThrow('GEMINI_API_KEY not configured');
+			} finally {
+				config.gemini.apiKey = 'test-gemini-key';
+			}
 		});
 	});
 
-	describe('sendAudio', () => {
-		it('should send audio in realtime_input format', async () => {
-			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
-			const config: BackendConfig = {
-				model: 'gemini-2.0-flash-exp',
-				language: undefined,
-				prompt: undefined,
-			};
-
-			const connectPromise = backend.connect(config);
-			mockWsManager.mockWs.simulateOpen();
-			mockWsManager.mockWs.simulateMessage(JSON.stringify({ setupComplete: {} }));
-			await connectPromise;
-
-			mockWsManager.mockWs.clearSentMessages();
-
-			const audioBase64 = 'T3B1c0F1ZGlvRGF0YQ==';
-			await backend.sendAudio(audioBase64);
-
-			const sentMessages = mockWsManager.mockWs.getSentMessages();
-			expect(sentMessages.length).toBe(1);
-
-			const audioMessage = JSON.parse(sentMessages[0]);
-			expect(audioMessage.realtime_input).toBeDefined();
-			expect(audioMessage.realtime_input.media_chunks).toHaveLength(1);
-			expect(audioMessage.realtime_input.media_chunks[0].mime_type).toBe('audio/pcm;rate=16000');
-			expect(audioMessage.realtime_input.media_chunks[0].data).toBe(audioBase64);
+	describe('audio', () => {
+		it('sends 16 kHz PCM as realtimeInput.audio', async () => {
+			const { backend, ws } = await connected();
+			await backend.sendAudio('AAAA');
+			expect(sent(ws)).toEqual([{ realtimeInput: { audio: { data: 'AAAA', mimeType: 'audio/pcm;rate=16000' } } }]);
+			expect(backend.getDesiredAudioFormat({ encoding: 'opus' } as any)).toEqual({ encoding: 'l16', sampleRate: 16000 });
 		});
 
-		it('should throw error when not connected', async () => {
+		it('refuses audio before the setup is complete', async () => {
 			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
-
-			await expect(backend.sendAudio('T3B1c0F1ZGlvRGF0YQ==')).rejects.toThrow(
-				'Cannot send audio: connection not ready',
-			);
+			void backend.connect({});
+			mockWsManager.mockWs.simulateOpen();
+			await expect(backend.sendAudio('AAAA')).rejects.toThrow('not ready');
 		});
 
-		it('should throw error when setupComplete not received', async () => {
-			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
-			const config: BackendConfig = {
-				model: 'gemini-2.0-flash-exp',
-				language: undefined,
-				prompt: undefined,
-			};
-
-			const connectPromise = backend.connect(config);
-			mockWsManager.mockWs.simulateOpen();
-			// Don't send setupComplete
-
-			// Try to send audio before setupComplete
-			await expect(backend.sendAudio('T3B1c0F1ZGlvRGF0YQ==')).rejects.toThrow(
-				'Cannot send audio: connection not ready',
-			);
-		});
-	});
-
-	describe('forceCommit', () => {
-		it('should be a no-op (no message sent)', async () => {
-			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
-			const config: BackendConfig = {
-				model: 'gemini-2.0-flash-exp',
-				language: undefined,
-				prompt: undefined,
-			};
-
-			const connectPromise = backend.connect(config);
-			mockWsManager.mockWs.simulateOpen();
-			mockWsManager.mockWs.simulateMessage(JSON.stringify({ setupComplete: {} }));
-			await connectPromise;
-
-			mockWsManager.mockWs.clearSentMessages();
-
+		it('forceCommit sends audioStreamEnd', async () => {
+			const { backend, ws } = await connected();
 			backend.forceCommit();
-
-			const sentMessages = mockWsManager.mockWs.getSentMessages();
-			expect(sentMessages.length).toBe(0);
+			expect(sent(ws)).toEqual([{ realtimeInput: { audioStreamEnd: true } }]);
 		});
 	});
 
-	describe('updatePrompt', () => {
-		it('should log warning (not supported)', async () => {
-			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
-			const config: BackendConfig = {
-				model: 'gemini-2.0-flash-exp',
-				language: undefined,
-				prompt: undefined,
-			};
+	describe('transcripts', () => {
+		it('emits interims and the final of one utterance with the same message_id, and the language on the final', async () => {
+			const { ws, onInterim, onFinal } = await connected();
+			ws.simulateMessage(activity('ACTIVITY_START'));
+			ws.simulateMessage(interim('Oops, I'));
+			ws.simulateMessage(interim('Oops, I hijacked myself'));
+			ws.simulateMessage(final('Oops, I hijacked myself.', 'en'));
+			ws.simulateMessage(JSON.stringify({ serverContent: { generationComplete: true } }));
+			ws.simulateMessage(activity('ACTIVITY_END'));
+			ws.simulateMessage(interim('Добро'));
+			ws.simulateMessage(final('Добро утро.', 'bg'));
+			await flush();
 
-			const connectPromise = backend.connect(config);
-			mockWsManager.mockWs.simulateOpen();
-			mockWsManager.mockWs.simulateMessage(JSON.stringify({ setupComplete: {} }));
-			await connectPromise;
-
-			mockWsManager.mockWs.clearSentMessages();
-
-			backend.updatePrompt('New prompt');
-
-			const sentMessages = mockWsManager.mockWs.getSentMessages();
-			expect(sentMessages.length).toBe(0);
-		});
-	});
-
-	describe('handleMessage - serverContent', () => {
-		it('should call onCompleteTranscription for text responses', async () => {
-			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
-			const onCompleteSpy = vi.fn();
-			backend.onCompleteTranscription = onCompleteSpy;
-
-			const config: BackendConfig = {
-				model: 'gemini-2.0-flash-exp',
-				language: undefined,
-				prompt: undefined,
-			};
-
-			const connectPromise = backend.connect(config);
-			mockWsManager.mockWs.simulateOpen();
-			mockWsManager.mockWs.simulateMessage(JSON.stringify({ setupComplete: {} }));
-			await connectPromise;
-
-			const serverContentMessage = {
-				serverContent: {
-					modelTurn: {
-						parts: [
-							{
-								text: 'Hello world',
-							},
-						],
-					},
-				},
-			};
-
-			mockWsManager.mockWs.simulateMessage(JSON.stringify(serverContentMessage));
-
-			expect(onCompleteSpy).toHaveBeenCalledTimes(1);
-			const transcription: TranscriptionMessage = onCompleteSpy.mock.calls[0][0];
-			expect(transcription.transcript[0].text).toBe('Hello world');
-			expect(transcription.is_interim).toBe(false);
-			expect(transcription.participant).toEqual({ id: 'participant-1' });
+			expect(onInterim.mock.calls.map(([m]) => m.transcript[0].text)).toEqual(['Oops, I', 'Oops, I hijacked myself', 'Добро']);
+			expect(onInterim.mock.calls.every(([m]) => m.is_interim)).toBe(true);
+			expect(onFinal).toHaveBeenCalledTimes(2);
+			const [first, second] = onFinal.mock.calls.map(([m]) => m);
+			expect(first).toMatchObject({ transcript: [{ text: 'Oops, I hijacked myself.' }], is_interim: false, language: 'en' });
+			expect(second).toMatchObject({ transcript: [{ text: 'Добро утро.' }], language: 'bg' });
+			expect(first.message_id).toBe(onInterim.mock.calls[0][0].message_id);
+			expect(onInterim.mock.calls[1][0].message_id).toBe(first.message_id);
+			expect(second.message_id).toBe(onInterim.mock.calls[2][0].message_id);
+			expect(second.message_id).not.toBe(first.message_id);
+			expect(first.participant).toEqual({ id: 'participant-1' });
 		});
 
-		it('should handle multiple text parts', async () => {
-			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
-			const onCompleteSpy = vi.fn();
-			backend.onCompleteTranscription = onCompleteSpy;
-
-			const config: BackendConfig = {
-				model: 'gemini-2.0-flash-exp',
-				language: undefined,
-				prompt: undefined,
-			};
-
-			const connectPromise = backend.connect(config);
-			mockWsManager.mockWs.simulateOpen();
-			mockWsManager.mockWs.simulateMessage(JSON.stringify({ setupComplete: {} }));
-			await connectPromise;
-
-			const serverContentMessage = {
-				serverContent: {
-					modelTurn: {
-						parts: [
-							{
-								text: 'First part',
-							},
-							{
-								text: 'Second part',
-							},
-						],
-					},
-				},
-			};
-
-			mockWsManager.mockWs.simulateMessage(JSON.stringify(serverContentMessage));
-
-			expect(onCompleteSpy).toHaveBeenCalledTimes(2);
-			expect(onCompleteSpy.mock.calls[0][0].transcript[0].text).toBe('First part');
-			expect(onCompleteSpy.mock.calls[1][0].transcript[0].text).toBe('Second part');
+		it('handles frames in order when an earlier frame needs async decoding', async () => {
+			const { ws, onInterim, onFinal } = await connected();
+			const order: string[] = [];
+			onInterim.mockImplementation(() => order.push('interim'));
+			onFinal.mockImplementation(() => order.push('final'));
+			ws.simulateMessage(new Blob([interim('one')]));
+			ws.simulateMessage(new TextEncoder().encode(final('one two')).buffer);
+			await flush();
+			expect(order).toEqual(['interim', 'final']);
 		});
 
-		it('should skip empty text parts', async () => {
-			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
-			const onCompleteSpy = vi.fn();
-			backend.onCompleteTranscription = onCompleteSpy;
-
-			const config: BackendConfig = {
-				model: 'gemini-2.0-flash-exp',
-				language: undefined,
-				prompt: undefined,
-			};
-
-			const connectPromise = backend.connect(config);
-			mockWsManager.mockWs.simulateOpen();
-			mockWsManager.mockWs.simulateMessage(JSON.stringify({ setupComplete: {} }));
-			await connectPromise;
-
-			const serverContentMessage = {
-				serverContent: {
-					modelTurn: {
-						parts: [
-							{
-								text: '   ',
-							},
-						],
-					},
-				},
-			};
-
-			mockWsManager.mockWs.simulateMessage(JSON.stringify(serverContentMessage));
-
-			expect(onCompleteSpy).not.toHaveBeenCalled();
+		it('drops empty finals', async () => {
+			const { ws, onFinal } = await connected();
+			ws.simulateMessage(final('  '));
+			await flush();
+			expect(onFinal).not.toHaveBeenCalled();
 		});
-	});
 
-	describe('handleMessage - parse failure', () => {
 		it('does not log the text of a parse error for a frame that is not JSON', async () => {
-			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
-			const connectPromise = backend.connect({ model: 'gemini-2.0-flash-exp', language: undefined, prompt: undefined });
-			mockWsManager.mockWs.simulateOpen();
-			mockWsManager.mockWs.simulateMessage(JSON.stringify({ setupComplete: {} }));
-			await connectPromise;
-
-			mockWsManager.mockWs.simulateMessage('she said it was fine');
-
-			const logged = vi.mocked(logger.error).mock.calls.map((args) => args.map(String).join(' ')).join('\n');
+			const { ws } = await connected();
+			ws.simulateMessage('she said it was fine');
+			await flush();
+			const logged = vi
+				.mocked(logger.error)
+				.mock.calls.map((args) => args.map(String).join(' '))
+				.join('\n');
 			expect(logged).toContain('Failed to parse Gemini message as JSON');
 			expect(logged).not.toContain('she said');
 		});
 	});
 
-	describe('handleMessage - error', () => {
-		it('logs the message of an error frame, not the whole frame', async () => {
-			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
-			backend.onError = vi.fn();
-			const connectPromise = backend.connect({ model: 'gemini-2.0-flash-exp', language: undefined, prompt: undefined });
-			mockWsManager.mockWs.simulateOpen();
-			mockWsManager.mockWs.simulateMessage(JSON.stringify({ setupComplete: {} }));
-			await connectPromise;
-
-			mockWsManager.mockWs.simulateMessage(JSON.stringify({ error: { message: 'Rate limit exceeded', details: 'what she said' } }));
-
-			const logged = vi.mocked(logger.error).mock.calls.map((args) => args.map(String).join(' ')).join('\n');
-			expect(logged).toContain('Rate limit exceeded');
-			expect(logged).not.toContain('what she said');
-		});
-
-		it('should call onError for error messages', async () => {
-			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
-			const onErrorSpy = vi.fn();
-			backend.onError = onErrorSpy;
-
-			const config: BackendConfig = {
-				model: 'gemini-2.0-flash-exp',
-				language: undefined,
-				prompt: undefined,
-			};
-
-			const connectPromise = backend.connect(config);
-			mockWsManager.mockWs.simulateOpen();
-			mockWsManager.mockWs.simulateMessage(JSON.stringify({ setupComplete: {} }));
-			await connectPromise;
-
-			const errorMessage = {
-				error: {
-					message: 'Rate limit exceeded',
-				},
-			};
-
-			mockWsManager.mockWs.simulateMessage(JSON.stringify(errorMessage));
-
-			expect(onErrorSpy).toHaveBeenCalledWith('api_error', 'Rate limit exceeded');
-		});
-	});
-
 	describe('close', () => {
-		it('should close WebSocket connection and reset setupComplete', async () => {
-			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
-			const config: BackendConfig = {
-				model: 'gemini-2.0-flash-exp',
-				language: undefined,
-				prompt: undefined,
-			};
-
-			const connectPromise = backend.connect(config);
-			mockWsManager.mockWs.simulateOpen();
-			mockWsManager.mockWs.simulateMessage(JSON.stringify({ setupComplete: {} }));
-			await connectPromise;
-
-			backend.close();
-
-			// Run pending timers
-			await new Promise((resolve) => setImmediate(resolve));
-
-			expect(mockWsManager.mockWs.readyState).toBe(MockWebSocket.CLOSED);
-			expect(backend.getStatus()).toBe('closed');
-
-			// Verify sendAudio now fails due to setupComplete being reset
-			await expect(backend.sendAudio('test')).rejects.toThrow('Cannot send audio: connection not ready');
+		it('reports onClosed when the server closes the active connection', async () => {
+			const { backend, ws, onClosed } = await connected();
+			ws.simulateClose(1011, 'internal');
+			expect(onClosed).toHaveBeenCalledTimes(1);
+			expect(backend.getStatus()).toBe('failed');
 		});
 
-		it('should be safe to call multiple times', async () => {
-			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
-			const config: BackendConfig = {
-				model: 'gemini-2.0-flash-exp',
-				language: undefined,
-				prompt: undefined,
-			};
-
-			const connectPromise = backend.connect(config);
-			mockWsManager.mockWs.simulateOpen();
-			mockWsManager.mockWs.simulateMessage(JSON.stringify({ setupComplete: {} }));
-			await connectPromise;
-
+		it('close() closes the connection, does not report onClosed and is idempotent', async () => {
+			const { backend, ws, onClosed } = await connected();
 			backend.close();
 			backend.close();
-			backend.close();
-
+			await vi.advanceTimersByTimeAsync(10);
 			expect(backend.getStatus()).toBe('closed');
+			expect(ws.readyState).toBe(3);
+			expect(onClosed).not.toHaveBeenCalled();
+		});
+
+		it('reports an API error frame on the connection in use through onError', async () => {
+			const { backend, ws } = await connected();
+			const onError = vi.fn();
+			backend.onError = onError;
+			ws.simulateMessage(JSON.stringify({ error: { code: 429, message: 'Quota exceeded' } }));
+			await flush();
+			expect(onError).toHaveBeenCalledWith('api_error', 'Quota exceeded');
+		});
+
+		it('drops frames that arrive after close()', async () => {
+			const { backend, ws, onInterim, onFinal } = await connected();
+			ws.simulateMessage(new Blob([final('late')]));
+			backend.close();
+			await flush();
+			expect(onInterim).not.toHaveBeenCalled();
+			expect(onFinal).not.toHaveBeenCalled();
 		});
 	});
 
-	describe('getStatus', () => {
-		it('should return pending before connection', () => {
-			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
-			expect(backend.getStatus()).toBe('pending');
-		});
+	describe('rotation (10-minute connection limit)', () => {
+		it('opens a new connection after the soft limit when there is no speech, then flushes and drops the old one', async () => {
+			const { backend, ws: first, onFinal, onClosed } = await connected();
 
-		it('should return pending after open but before setupComplete', async () => {
-			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
-			const config: BackendConfig = {
-				model: 'gemini-2.0-flash-exp',
-				language: undefined,
-				prompt: undefined,
-			};
+			await vi.advanceTimersByTimeAsync(ROTATE);
+			const second = mockWsManager.mockWs;
+			expect(second).not.toBe(first);
+			second.simulateOpen();
+			expect(sent(second)[0].setup).toBeDefined();
 
-			const connectPromise = backend.connect(config);
-			mockWsManager.mockWs.simulateOpen();
+			// Audio stays on the old connection until the new one is ready.
+			await backend.sendAudio('OLD');
+			expect(sent(first).at(-1)).toEqual({ realtimeInput: { audio: { data: 'OLD', mimeType: 'audio/pcm;rate=16000' } } });
 
-			expect(backend.getStatus()).toBe('pending');
-		});
+			second.simulateMessage(JSON.stringify({ setupComplete: {} }));
+			await flush();
+			second.clearSentMessages();
+			await backend.sendAudio('NEW');
+			expect(sent(second)).toEqual([{ realtimeInput: { audio: { data: 'NEW', mimeType: 'audio/pcm;rate=16000' } } }]);
+			expect(sent(first).at(-1)).toEqual({ realtimeInput: { audioStreamEnd: true } });
 
-		it('should return connected after setupComplete', async () => {
-			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
-			const config: BackendConfig = {
-				model: 'gemini-2.0-flash-exp',
-				language: undefined,
-				prompt: undefined,
-			};
-
-			const connectPromise = backend.connect(config);
-			mockWsManager.mockWs.simulateOpen();
-			mockWsManager.mockWs.simulateMessage(JSON.stringify({ setupComplete: {} }));
-			await connectPromise;
-
+			// With no utterance in progress, it is closed after the drain time, without onClosed.
+			await vi.advanceTimersByTimeAsync(5_010);
+			expect(first.readyState).toBe(3);
+			expect(onClosed).not.toHaveBeenCalled();
+			expect(onFinal).not.toHaveBeenCalled();
 			expect(backend.getStatus()).toBe('connected');
 		});
 
-		it('should return closed after error', async () => {
-			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
-			const config: BackendConfig = {
-				model: 'gemini-2.0-flash-exp',
-				language: undefined,
-				prompt: undefined,
-			};
+		it('rotates again one period after a rotation, and not at the old hard deadline', async () => {
+			const { ws: first } = await connected();
+			await vi.advanceTimersByTimeAsync(ROTATE);
+			const second = await confirmSetup();
+			expect(second).not.toBe(first);
 
-			const connectPromise = backend.connect(config);
-			mockWsManager.mockWs.simulateError(new Error('Connection failed'));
+			await vi.advanceTimersByTimeAsync(60_000); // the hard deadline of the first connection
+			expect(mockWsManager.mockWs).toBe(second);
+			second.simulateMessage(activity('ACTIVITY_START'));
+			second.simulateMessage(activity('ACTIVITY_END'));
+			await flush();
+			expect(mockWsManager.mockWs).toBe(second);
 
-			await expect(connectPromise).rejects.toThrow();
-			expect(backend.getStatus()).toBe('closed');
+			await vi.advanceTimersByTimeAsync(ROTATE - 60_000);
+			expect(mockWsManager.mockWs).not.toBe(second);
 		});
 
-		it('should return closed after close', async () => {
-			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
-			const config: BackendConfig = {
-				model: 'gemini-2.0-flash-exp',
-				language: undefined,
-				prompt: undefined,
-			};
+		it('keeps a replaced connection open until the final of its utterance, and does not forward its interims', async () => {
+			const { ws: first, onInterim, onFinal } = await connected();
+			first.simulateMessage(activity('ACTIVITY_START'));
+			first.simulateMessage(interim('one'));
+			await vi.advanceTimersByTimeAsync(ROTATE + 60_000); // hard limit, in the middle of the utterance
+			await confirmSetup();
+			expect(sent(first).at(-1)).toEqual({ realtimeInput: { audioStreamEnd: true } });
 
-			const connectPromise = backend.connect(config);
-			mockWsManager.mockWs.simulateOpen();
-			mockWsManager.mockWs.simulateMessage(JSON.stringify({ setupComplete: {} }));
-			await connectPromise;
+			first.simulateMessage(interim('one two'));
+			first.simulateMessage(activity('ACTIVITY_END'));
+			await flush();
+			expect(first.readyState).toBe(1);
 
+			first.simulateMessage(final('one two three'));
+			await flush();
+			expect(onInterim).toHaveBeenCalledTimes(1);
+			expect(onFinal).toHaveBeenCalledTimes(1);
+			expect(onFinal.mock.calls[0][0].message_id).toBe(onInterim.mock.calls[0][0].message_id);
+			expect(first.readyState).toBe(3);
+		});
+
+		it('ignores an error frame and a goAway on a replaced connection', async () => {
+			const { backend, ws: first } = await connected();
+			const onError = vi.fn();
+			backend.onError = onError;
+			await vi.advanceTimersByTimeAsync(ROTATE);
+			const second = await confirmSetup();
+
+			first.simulateMessage(JSON.stringify({ error: { code: 500, message: 'Internal' } }));
+			first.simulateMessage(JSON.stringify({ goAway: { timeLeft: '1s' } }));
+			await flush();
+			expect(onError).not.toHaveBeenCalled();
+			expect(mockWsManager.mockWs).toBe(second);
+		});
+
+		it('close() during a rotation closes both connections and stops all timers', async () => {
+			const { backend, ws: first, onClosed } = await connected();
+			await vi.advanceTimersByTimeAsync(ROTATE);
+			const second = mockWsManager.mockWs;
+			second.simulateOpen();
 			backend.close();
+			await vi.advanceTimersByTimeAsync(ROTATE + 70_000);
+			expect(first.readyState).toBe(3);
+			expect(second.readyState).toBe(3);
+			expect(mockWsManager.mockWs).toBe(second); // no further connection
+			expect(onClosed).not.toHaveBeenCalled();
+		});
 
-			expect(backend.getStatus()).toBe('closed');
+		it('reports onClosed once when the connection in use closes before its replacement is ready', async () => {
+			const { backend, ws: first, onClosed } = await connected();
+			await vi.advanceTimersByTimeAsync(ROTATE);
+			const second = mockWsManager.mockWs;
+			second.simulateOpen();
+			first.simulateClose(1008, 'limit');
+			await flush();
+			expect(onClosed).toHaveBeenCalledTimes(1);
+			expect(backend.getStatus()).toBe('failed');
+			expect(second.readyState).toBe(3);
+		});
+
+		it('with GEMINI_ROTATE_AFTER_MS=0 rotates only on goAway', async () => {
+			config.gemini.rotateAfterMs = 0;
+			const { ws: first } = await connected();
+			await vi.advanceTimersByTimeAsync(20 * 60_000);
+			expect(mockWsManager.mockWs).toBe(first);
+			first.simulateMessage(JSON.stringify({ goAway: { timeLeft: '10s' } }));
+			await flush();
+			expect(mockWsManager.mockWs).not.toBe(first);
+		});
+
+		it('waits for the end of the current utterance before it rotates', async () => {
+			const { ws: first } = await connected();
+			first.simulateMessage(activity('ACTIVITY_START'));
+			await vi.advanceTimersByTimeAsync(ROTATE + 1_000);
+			expect(mockWsManager.mockWs).toBe(first);
+
+			first.simulateMessage(activity('ACTIVITY_END'));
+			await flush();
+			expect(mockWsManager.mockWs).not.toBe(first);
+		});
+
+		it('rotates in the middle of an utterance 60 s after the soft limit', async () => {
+			const { ws: first } = await connected();
+			first.simulateMessage(activity('ACTIVITY_START'));
+			await vi.advanceTimersByTimeAsync(ROTATE + 59_000);
+			expect(mockWsManager.mockWs).toBe(first);
+			await vi.advanceTimersByTimeAsync(1_000);
+			expect(mockWsManager.mockWs).not.toBe(first);
+		});
+
+		it('closes the replaced connection at its ACTIVITY_END, before the drain time', async () => {
+			const { ws: first, onFinal, onClosed } = await connected();
+			await vi.advanceTimersByTimeAsync(ROTATE);
+			const second = mockWsManager.mockWs;
+			second.simulateOpen();
+			second.simulateMessage(JSON.stringify({ setupComplete: {} }));
+			await flush();
+
+			first.simulateMessage(final('last words'));
+			first.simulateMessage(activity('ACTIVITY_END'));
+			await flush();
+			expect(onFinal).toHaveBeenCalledTimes(1);
+			expect(first.readyState).toBeGreaterThanOrEqual(2);
+			expect(second.readyState).toBe(1);
+			expect(onClosed).not.toHaveBeenCalled();
+		});
+
+		it('rotates at once on goAway', async () => {
+			const { ws: first } = await connected();
+			first.simulateMessage(activity('ACTIVITY_START'));
+			first.simulateMessage(JSON.stringify({ goAway: { timeLeft: '10s' } }));
+			await flush();
+			expect(mockWsManager.mockWs).not.toBe(first);
+		});
+
+		it('keeps the old connection and retries when the new one fails', async () => {
+			const { backend, ws: first, onClosed } = await connected();
+			await vi.advanceTimersByTimeAsync(ROTATE);
+			const second = mockWsManager.mockWs;
+			second.simulateOpen();
+			second.simulateClose(1011, 'busy');
+			await flush();
+
+			await backend.sendAudio('STILL');
+			expect(sent(first).at(-1).realtimeInput.audio.data).toBe('STILL');
+			expect(onClosed).not.toHaveBeenCalled();
+
+			await vi.advanceTimersByTimeAsync(5_000);
+			const third = mockWsManager.mockWs;
+			expect(third).not.toBe(second);
+
+			// The retry completes the rotation.
+			await confirmSetup();
+			await backend.sendAudio('NEW');
+			expect(sent(third)[0].realtimeInput.audio.data).toBe('NEW');
+			expect(sent(first).at(-1)).toEqual({ realtimeInput: { audioStreamEnd: true } });
+		});
+
+		it('retries a rotation whose replacement does not confirm its setup within 10 s', async () => {
+			const { ws: first, onClosed } = await connected();
+			await vi.advanceTimersByTimeAsync(ROTATE);
+			const second = mockWsManager.mockWs;
+			second.simulateOpen();
+			await vi.advanceTimersByTimeAsync(10_001);
+			expect(second.readyState).toBe(3);
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(mockWsManager.mockWs).not.toBe(second);
+			expect(mockWsManager.mockWs).not.toBe(first);
+			expect(onClosed).not.toHaveBeenCalled();
+		});
+
+		it('waits for a pause in speech before it retries, until the hard deadline', async () => {
+			const { ws: first } = await connected();
+			await vi.advanceTimersByTimeAsync(ROTATE);
+			const second = mockWsManager.mockWs;
+			second.simulateClose(1011, 'busy');
+			first.simulateMessage(activity('ACTIVITY_START'));
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(mockWsManager.mockWs).toBe(second); // no retry during speech
+
+			first.simulateMessage(activity('ACTIVITY_END'));
+			await flush();
+			expect(mockWsManager.mockWs).not.toBe(second);
 		});
 	});
 });

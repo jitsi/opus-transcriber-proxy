@@ -19,9 +19,14 @@ Measured provider behaviour and the `TranscriptionBackend` contract itself live 
 - When Deepgram provides `alternative.languages`, the first entry is always set as the `language` property on the `TranscriptionMessage` (both standard and diarized paths), unconditionally. `DEEPGRAM_INCLUDE_LANGUAGE=true` additionally appends the language as a text suffix (e.g. `[en]`) — these are independent behaviours
 
 **Gemini**
-- Multimodal model (primarily used for audio here)
-- Real-time API with WebSocket
-- Sends PCM audio
+- Dedicated speech-to-text model `gemini-transcribe-live-1` on the Live API (BidiGenerateContent); 16 kHz PCM
+- Interims and the final of one utterance share a `message_id`; the final carries `language`
+- `forceCommit()` sends `realtimeInput.audioStreamEnd`: the server finalizes at once and the session continues. It is not sent while audio flows, because speech right after it can be lost until the server VAD starts again (measured 2026-12-10)
+- The API ends a connection after 10 minutes. The backend rotates it (make before break) after `GEMINI_ROTATE_AFTER_MS`: at once if nobody speaks, else at the next `ACTIVITY_END`, and on `goAway` or 60 s later in any case. A failed replacement is tried again after 5 s, at a pause in speech until the 60 s deadline. The replaced connection gets `audioStreamEnd` and may still deliver its last final; its close never reaches `onClosed`. See `BACKENDS.md` for the steps and the metrics
+- Each new connection must confirm its setup within 10 s (`SETUP_TIMEOUT_MS`), for `connect()` and for a replacement. Without the limit, a replacement that never answers would block every later rotation until the server closes the old connection
+- The backend handles the frames of one connection in sequence (`inbox` promise chain). Decoding a `Blob` is async, so without the chain an interim and its final can change places. The backend drops the frames that arrive after `close()`
+- The model takes no prompt, so `updatePrompt()` is a no-op. The old generic-LLM mode (system prompt, text in `modelTurn`) and `GEMINI_TRANSCRIPTION_PROMPT` are gone
+- The CF Worker forwards `GEMINI_API_KEY` (as `''` when unset -> provider disabled) and, when set, `GEMINI_MODEL`/`GEMINI_LANGUAGE_CODES`/`GEMINI_CUSTOM_VOCABULARY`/`GEMINI_ROTATE_AFTER_MS` to the container via `buildContainerEnvVars`
 
 **xAI**
 - Uses xAI's WebSocket STT API (`wss://api.x.ai/v1/stt`); config entirely via URL query params (no session message)

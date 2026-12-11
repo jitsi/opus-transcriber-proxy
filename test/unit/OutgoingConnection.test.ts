@@ -59,9 +59,6 @@ vi.mock('../../src/config', () => ({
 		openai: {
 			transcriptionPrompt: 'Transcribe this audio',
 		},
-		gemini: {
-			transcriptionPrompt: 'Gemini transcribe prompt',
-		},
 	},
 	getDefaultProvider: vi.fn(() => 'openai'),
 }));
