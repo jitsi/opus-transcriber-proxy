@@ -15,10 +15,12 @@
  */
 
 /**
- * Pacing tests for TranslatorConnection. The providers deliver translated audio faster than real time (xAI hands
+ * Pacing tests for TranslatorConnection. A provider may deliver translated audio far faster than real time (xAI hands
  * over a whole phrase, several seconds of audio, in one burst of a few hundred milliseconds), and a burst longer
  * than a WebRTC client's jitter buffer makes the client flush and lose part of it. So the connection queues the
- * encoded voice frames in a MediaPacer and releases one per 20 ms, at most `paceLeadMs` ahead of real time. The
+ * encoded voice frames in a MediaPacer and releases one per 20 ms, at most `paceLeadMs` ahead of real time. With
+ * no `paceLeadMs` configured the lead follows the stream (pass-through at 1000 ms, 200 ms while it bursts and for
+ * 30 s after); most tests here set 200 explicitly. The
  * harness mirrors the talk-boundary tests': an encoder that emits one frame per delta (3 bytes, the first of which
  * counts the deltas so a test can tell which frames survived), a fake provider socket driven directly, and fake
  * timers so release times and the RTP timeline are deterministic.
@@ -31,7 +33,7 @@ import type { TranslationRuntime } from '../../src/translate/runtime';
 
 const SAMPLES_PER_FRAME = (RTP_CLOCK_RATE * FRAME_DURATION_MS) / 1000;
 const TALK_TIMEOUT_MS = 300;
-// The default lead (200 ms) is ten frames: that many are released at once, the rest one per 20 ms.
+// A 200 ms lead (the lead these tests set) is ten frames: that many are released at once, the rest one per 20 ms.
 const LEAD_MS = 200;
 const LEAD_FRAMES = LEAD_MS / FRAME_DURATION_MS;
 
@@ -61,6 +63,7 @@ function makeFakeWebSocket(): FakeWs {
 }
 
 let mockInDtx = false;
+let mockEncodeThrows = false;
 let encodedFrames = 0;
 
 function makeHarness(
@@ -99,7 +102,10 @@ function makeHarness(
 		createOpusEncoder: () =>
 			({
 				ready: Promise.resolve(),
-				encodeFrame: () => [{ data: new Uint8Array([encodedFrames++ & 0xff, 2, 3]), inDtx: mockInDtx, audioLevel: 23 }],
+				encodeFrame: () => {
+					if (mockEncodeThrows) throw new Error('encode failed');
+					return [{ data: new Uint8Array([encodedFrames++ & 0xff, 2, 3]), inDtx: mockInDtx, audioLevel: 23 }];
+				},
 				reset: () => {},
 				free: () => {},
 			}) as any,
@@ -118,6 +124,7 @@ describe('TranslatorConnection pacing', () => {
 	beforeEach(() => {
 		vi.useFakeTimers();
 		mockInDtx = false;
+		mockEncodeThrows = false;
 		encodedFrames = 0;
 	});
 	afterEach(() => {
@@ -126,7 +133,8 @@ describe('TranslatorConnection pacing', () => {
 	});
 
 	async function connect(
-		paceLeadMs: number | undefined = undefined,
+		// These tests state the lead they measure against; 'unset' configures none, so the connection goes by the stream.
+		paceLeadMs: number | 'unset' = 200,
 		configOverrides: Partial<TranslationRuntime['config']> = {},
 	): Promise<{
 		conn: TranslatorConnection;
@@ -134,8 +142,9 @@ describe('TranslatorConnection pacing', () => {
 		media: Array<[number, number, number]>; // [rtpSequenceNumber, timestamp, audioLevel]
 		starts: Array<[string, number]>;
 		stops: Array<[string, number, { bytesSent: number; duration: number }]>;
+		runtime: TranslationRuntime;
 	}> {
-		const { runtime, sockets } = makeHarness(paceLeadMs, configOverrides);
+		const { runtime, sockets } = makeHarness(paceLeadMs === 'unset' ? undefined : paceLeadMs, configOverrides);
 		const conn = new TranslatorConnection('55555555-a0', { targetLanguage: 'fr' }, runtime);
 		const media: Array<[number, number, number]> = [];
 		const starts: Array<[string, number]> = [];
@@ -147,7 +156,7 @@ describe('TranslatorConnection pacing', () => {
 		const ws = sockets[0];
 		ws.fireOpen();
 		await flushMicrotasks();
-		return { conn, ws, media, starts, stops };
+		return { conn, ws, media, starts, stops, runtime };
 	}
 
 	it('releases a burst at real time: the lead at once, then one frame per 20 ms, on a contiguous RTP timeline', async () => {
@@ -245,7 +254,7 @@ describe('TranslatorConnection pacing', () => {
 	});
 
 	it('caps the queue at 15 s of audio, dropping the oldest 3 s as one block, warning once, counting them and reporting the total at close', async () => {
-		const { runtime, sockets } = makeHarness(undefined);
+		const { runtime, sockets } = makeHarness(200);
 		const increments: Array<Record<string, unknown>> = [];
 		runtime.createMetricBatcher = () => ({ increment: (m) => increments.push(m), flush: () => {} });
 		const conn = new TranslatorConnection('55555555-a0', { targetLanguage: 'fr' }, runtime);
@@ -367,7 +376,7 @@ describe('TranslatorConnection pacing', () => {
 	it('does not close an idle direction while audio is still queued, even with the talk timer disabled', async () => {
 		// Talk timer off (a talk never ends by silence) and a short idle close, as the pre-pacer guard could not
 		// protect this case: the idle check used to look only at the talk.
-		const { conn, ws, media } = await connect(undefined, { talkSilenceTimeoutMs: 0, idleCloseMs: 1000 });
+		const { conn, ws, media } = await connect(200, { talkSilenceTimeoutMs: 0, idleCloseMs: 1000 });
 		const closed = vi.fn();
 		conn.onClosed = closed;
 		conn.handleMediaEvent({ event: 'media', media: { tag: '55555555-a0', chunk: 1, timestamp: 0, payload: 'AAAA' } });
@@ -398,5 +407,239 @@ describe('TranslatorConnection pacing', () => {
 		expect(media).toHaveLength(5); // 100 ms = five frames in flight
 		await vi.advanceTimersByTimeAsync(1000);
 		expect(media).toHaveLength(50);
+	});
+	describe('with no lead configured, by what the stream does', () => {
+		it('forwards audio that comes at about real time as it arrives, chunk after chunk', async () => {
+			const { ws, media } = await connect('unset');
+			for (let chunk = 1; chunk <= 5; chunk++) {
+				for (let i = 0; i < 20; i++) ws.fireMessage(audioDelta()); // 400 ms at once
+				expect(media).toHaveLength(chunk * 20);
+				await vi.advanceTimersByTimeAsync(400);
+			}
+			// A chunk that comes half a second early is still inside the pass-through lead.
+			for (let i = 0; i < 45; i++) ws.fireMessage(audioDelta());
+			expect(media).toHaveLength(145);
+		});
+
+		it('paces a stream once it runs over a second ahead, and keeps pacing it between its bursts', async () => {
+			const { ws, media, runtime } = await connect('unset');
+			for (let i = 0; i < 250; i++) ws.fireMessage(audioDelta()); // a 5 s phrase in one burst
+			expect(media).toHaveLength(50); // the first second had gone out before the stream showed what it is
+			expect(runtime.logger.info).toHaveBeenCalledWith(expect.stringMatching(/over 1000 ms ahead of real time: pacing it at 200 ms/));
+
+			// Nothing more until playout has come within the pacing lead, then one frame per 20 ms.
+			await vi.advanceTimersByTimeAsync(800);
+			expect(media).toHaveLength(50);
+			await vi.advanceTimersByTimeAsync(20);
+			expect(media).toHaveLength(51);
+			await vi.advanceTimersByTimeAsync(100);
+			expect(media).toHaveLength(56);
+
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(media).toHaveLength(250);
+			for (let i = 0; i < 100; i++) ws.fireMessage(audioDelta()); // the next phrase, 2 s
+			expect(media).toHaveLength(260); // ten frames, the pacing lead: the stream stays paced
+
+			// That burst renewed the hold: 30 s after the first one, the stream is still paced.
+			await vi.advanceTimersByTimeAsync(25_000);
+			expect(media).toHaveLength(350);
+			for (let i = 0; i < 100; i++) ws.fireMessage(audioDelta());
+			expect(media).toHaveLength(360);
+		});
+
+		it('passes a stream through again once it has kept to real time for the hold', async () => {
+			const { conn, ws, media, runtime } = await connect('unset');
+			for (let i = 0; i < 100; i++) ws.fireMessage(audioDelta()); // a 2 s backlog at once, as after a stall
+			expect(media).toHaveLength(50);
+			await vi.advanceTimersByTimeAsync(5000);
+			expect(media).toHaveLength(100);
+
+			// 400 ms chunks at real time: paced while the hold lasts...
+			for (let i = 0; i < 20; i++) ws.fireMessage(audioDelta());
+			expect(media).toHaveLength(110);
+			await vi.advanceTimersByTimeAsync(30_000);
+			expect(media).toHaveLength(120);
+			// ...and forwarded whole after it.
+			for (let i = 0; i < 20; i++) ws.fireMessage(audioDelta());
+			expect(media).toHaveLength(140);
+			expect(runtime.logger.debug).toHaveBeenCalledWith(expect.stringMatching(/stayed within 1000 ms of real time for 30 s: passing it through again/));
+
+			// A second backlog: paced again, said at debug this time, and both are in the summary at close.
+			for (let i = 0; i < 100; i++) ws.fireMessage(audioDelta());
+			await vi.advanceTimersByTimeAsync(5000);
+			const pacingLines = () => vi.mocked(runtime.logger.info).mock.calls.filter((c) => /pacing it at 200 ms/.test(String(c[0])));
+			expect(pacingLines()).toHaveLength(1);
+			conn.close();
+			// Paced from 0 to about 35 s (the hold ran out at the next push), then for the last 5 s.
+			expect(runtime.logger.info).toHaveBeenCalledWith(expect.stringMatching(/was paced 2 time\(s\), 40 s in all \(paced at close\)/));
+		});
+
+		it('paces again a stream that bursts after it had gone back to passing through', async () => {
+			const { ws, media } = await connect('unset');
+			for (let i = 0; i < 100; i++) ws.fireMessage(audioDelta());
+			await vi.advanceTimersByTimeAsync(31_000);
+			for (let i = 0; i < 45; i++) ws.fireMessage(audioDelta()); // passing through again: 900 ms at once
+			expect(media).toHaveLength(145);
+			await vi.advanceTimersByTimeAsync(2000);
+			for (let i = 0; i < 250; i++) ws.fireMessage(audioDelta());
+			expect(media).toHaveLength(195); // the pass-through lead, a full second
+			await vi.advanceTimersByTimeAsync(10_000);
+			for (let i = 0; i < 100; i++) ws.fireMessage(audioDelta());
+			expect(media).toHaveLength(405); // paced at 200 again
+		});
+
+		it('takes a stream for bursting only over a second ahead', async () => {
+			// Exactly a second at once, twice: still passing through.
+			const even = await connect('unset');
+			for (let i = 0; i < 50; i++) even.ws.fireMessage(audioDelta());
+			await vi.advanceTimersByTimeAsync(1000);
+			for (let i = 0; i < 50; i++) even.ws.fireMessage(audioDelta());
+			expect(even.media).toHaveLength(100);
+
+			// 1.2 s at once: paced from there, so the next chunk gets the pacing lead.
+			const over = await connect('unset');
+			for (let i = 0; i < 60; i++) over.ws.fireMessage(audioDelta());
+			expect(over.media).toHaveLength(50);
+			await vi.advanceTimersByTimeAsync(5000);
+			for (let i = 0; i < 40; i++) over.ws.fireMessage(audioDelta());
+			expect(over.media).toHaveLength(70);
+			// Said once for the burst, not once per frame of it.
+			const lines = [...vi.mocked(over.runtime.logger.info).mock.calls, ...vi.mocked(over.runtime.logger.debug).mock.calls];
+			expect(lines.filter((c) => /pacing it at 200 ms/.test(String(c[0])))).toHaveLength(1);
+		});
+
+		it('says nothing about pacing at close for a stream that was passed through throughout', async () => {
+			const { conn, ws, runtime } = await connect('unset');
+			for (let i = 0; i < 20; i++) ws.fireMessage(audioDelta());
+			await vi.advanceTimersByTimeAsync(1000);
+			conn.close();
+			expect(vi.mocked(runtime.logger.info).mock.calls.filter((c) => /paced/.test(String(c[0])))).toHaveLength(0);
+		});
+
+		it('keeps a configured lead whatever the stream does', async () => {
+			const { ws, media } = await connect(600);
+			for (let i = 0; i < 250; i++) ws.fireMessage(audioDelta());
+			expect(media).toHaveLength(30);
+			await vi.advanceTimersByTimeAsync(10_000);
+			for (let i = 0; i < 250; i++) ws.fireMessage(audioDelta());
+			expect(media).toHaveLength(280);
+		});
+	});
+
+	it('stamps speech that arrives late contiguously, and a pause the provider sent as a gap', async () => {
+		const { ws, media } = await connect(0);
+		ws.fireMessage(audioDelta());
+		// The next frame of the same speech arrives 150 ms late: no hole in the RTP timeline.
+		await vi.advanceTimersByTimeAsync(170);
+		ws.fireMessage(audioDelta());
+		expect(media[1][1] - media[0][1]).toBe(960);
+
+		// Silence in the provider's audio (a DTX frame, dropped), then speech: the pause is in the timeline.
+		await vi.advanceTimersByTimeAsync(20);
+		mockInDtx = true;
+		ws.fireMessage(audioDelta());
+		mockInDtx = false;
+		await vi.advanceTimersByTimeAsync(150);
+		ws.fireMessage(audioDelta());
+		expect(media[2][1] - media[1][1]).toBeGreaterThan(960 + 100 * 48);
+	});
+	it('keeps a late chunk contiguous through the pacer with no lead configured, and gaps a pause', async () => {
+		const { ws, media } = await connect('unset');
+		const chunk = () => {
+			for (let i = 0; i < 20; i++) ws.fireMessage(audioDelta());
+		};
+		chunk(); // 400 ms of speech, forwarded at once
+		expect(media).toHaveLength(20);
+		await vi.advanceTimersByTimeAsync(550); // the next chunk comes 150 ms after the first has played out
+		chunk();
+		expect(media).toHaveLength(40);
+		expect(media[20][1] - media[19][1]).toBe(960);
+
+		// A pause in the provider's audio is a gap however short the wait.
+		await vi.advanceTimersByTimeAsync(400);
+		mockInDtx = true;
+		ws.fireMessage(audioDelta());
+		mockInDtx = false;
+		await vi.advanceTimersByTimeAsync(150);
+		chunk();
+		expect(media[40][1] - media[39][1]).toBeGreaterThan(960 + 100 * 48);
+	});
+
+	it('does not stamp as late the frame released after the pacer dropped frames at its cap', async () => {
+		// Only seen when the release after the drop finds the timestamper idle, as after a stall of the event loop.
+		const { ws, media } = await connect(200);
+		for (let i = 0; i < 10 + 750; i++) ws.fireMessage(audioDelta());
+		vi.setSystemTime(Date.now() + 400); // a stall: no timer ran
+		ws.fireMessage(audioDelta()); // over the cap: the oldest 150 are dropped
+		await vi.advanceTimersByTimeAsync(20);
+		expect(media[10][1] - media[9][1]).toBeGreaterThan(960 + 100 * 48);
+
+		// The drop marks one release only: a late chunk long after it is late again, not a gap.
+		await vi.advanceTimersByTimeAsync(601 * 20 + 130); // the queue plays out, and 150 ms more
+		expect(media).toHaveLength(611);
+		ws.fireMessage(audioDelta());
+		await vi.advanceTimersByTimeAsync(20);
+		expect(media).toHaveLength(612);
+		expect(media[611][1] - media[610][1]).toBe(960);
+	});
+
+	it('does not stamp a frame as late once its talk has ended', async () => {
+		// The talk timeout (300 ms here) is shorter than the late tolerance (500 ms): a frame 400 ms late finds the
+		// talk stopped, and the stop said the source went silent, so the frame starts a new talk after a gap.
+		const { ws, media, starts, stops } = await connect(0);
+		ws.fireMessage(audioDelta());
+		await vi.advanceTimersByTimeAsync(420);
+		expect(stops).toHaveLength(1);
+		ws.fireMessage(audioDelta());
+		expect(starts).toHaveLength(2);
+		expect(media[1][1] - media[0][1]).toBeGreaterThan(960 + 300 * 48);
+		expect(starts[1][1]).toBeGreaterThan(stops[0][1]);
+	});
+
+	it('does not stamp a frame as late after a delta that failed to encode', async () => {
+		const { ws, media } = await connect(0);
+		ws.fireMessage(audioDelta());
+		mockEncodeThrows = true;
+		ws.fireMessage(audioDelta()); // lost
+		mockEncodeThrows = false;
+		await vi.advanceTimersByTimeAsync(170);
+		ws.fireMessage(audioDelta());
+		expect(media).toHaveLength(2);
+		expect(media[1][1] - media[0][1]).toBeGreaterThan(960 + 100 * 48);
+	});
+
+	it('stamps late speech the same way on xAI: the rule does not depend on the provider', async () => {
+		const { runtime, sockets } = makeHarness(0, { xaiApiKey: 'x-key' });
+		const conn = new TranslatorConnection('55555555-a0', { targetLanguage: 'fr', provider: 'xai' }, runtime);
+		const timestamps: number[] = [];
+		conn.onAudioFrame = (_tag, _seq, ts) => timestamps.push(ts);
+		await flushMicrotasks();
+		const ws = sockets[0];
+		ws.fireOpen();
+		ws.fireMessage(JSON.stringify({ type: 'session.created', session: { id: 's' } }));
+		ws.fireMessage(JSON.stringify({ type: 'session.updated', session: { id: 's' } }));
+		ws.fireMessage(audioDelta());
+		await vi.advanceTimersByTimeAsync(170);
+		ws.fireMessage(audioDelta());
+		expect(timestamps[1] - timestamps[0]).toBe(960);
+		// Once the talk has ended (300 ms here), what follows is a new phrase after a pause.
+		await vi.advanceTimersByTimeAsync(420);
+		ws.fireMessage(audioDelta());
+		expect(timestamps[2] - timestamps[1]).toBeGreaterThan(960 + 300 * 48);
+	});
+
+	it('logs at close how many late chunks were stamped as contiguous', async () => {
+		const { runtime, sockets } = makeHarness(0);
+		const conn = new TranslatorConnection('55555555-a0', { targetLanguage: 'fr' }, runtime);
+		conn.onAudioFrame = () => {};
+		await flushMicrotasks();
+		sockets[0].fireOpen();
+		sockets[0].fireMessage(audioDelta());
+		await vi.advanceTimersByTimeAsync(170);
+		sockets[0].fireMessage(audioDelta());
+		await vi.advanceTimersByTimeAsync(140);
+		sockets[0].fireMessage(audioDelta());
+		conn.close();
+		expect(runtime.logger.info).toHaveBeenCalledWith(expect.stringMatching(/2 chunk\(s\) came late within a talk, 270 ms in total/));
 	});
 });

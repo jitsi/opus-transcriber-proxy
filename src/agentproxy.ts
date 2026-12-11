@@ -85,6 +85,8 @@ const MAX_QUEUED_AGENT_FRAMES = 3000; // 60 s of agent audio waiting in the pace
 interface AgentReturnFrame {
 	payload: Uint8Array;
 	audioLevel?: number;
+	/** The agent's speech was not broken off between the previous queued frame and this one (see `dropSinceVoice`). */
+	continuesSpeech: boolean;
 }
 /** WebSocket close code towards the agent when it broke the media contract. */
 const CLOSE_CODE_POLICY_VIOLATION = 1008;
@@ -226,6 +228,23 @@ export class AgentProxy extends Emitter {
 	private pendingReturnPcm: Uint8Array = new Uint8Array(0);
 
 	private readonly rtpTimestamper = new RtpTimestamper();
+	/**
+	 * Whether the agent's speech was broken off since the last queued frame: a silence frame, a barge-in,
+	 * audio dropped (at the queue's cap, while the encoder initialises, for want of a tag) or lost to an
+	 * encode failure, the end of the talk, or no frame queued yet. A frame with this unset continues the
+	 * previous one's speech, so the timestamper takes a late arrival (up to its 500 ms tolerance, and only
+	 * while the talk is open) as late and not as a pause (`RtpTimestamper.nextFrameTimestamp`): an agent
+	 * that streams speech in chunks at about real time would otherwise be heard with a hole wherever a
+	 * chunk came over 100 ms late. An agent that stops sending for a short pause, where the contract asks
+	 * for digital silence, has that pause taken as lateness too; the pause is still heard, as concealment
+	 * and not as marked silence.
+	 */
+	private dropSinceVoice = true;
+	/** A frame was dropped at its release (no tag yet): the next one released does not continue the last sent. */
+	private droppedAtRelease = false;
+	/** Frames stamped as late and not as a pause (`RtpFrameTiming.lateMs`), and their total lateness; logged at close. */
+	private lateFrames = 0;
+	private lateFramesMs = 0;
 	private readonly pacer: MediaPacer<AgentReturnFrame>;
 
 	/** Monotonic mediajson wire-envelope sequence for bridge-bound messages. */
@@ -256,7 +275,7 @@ export class AgentProxy extends Emitter {
 		this.mediaFormat = this.opus ? AGENT_OPUS_MEDIA_FORMAT : AGENT_MEDIA_FORMAT;
 		this.pacer = new MediaPacer<AgentReturnFrame>({
 			leadMs: options.paceLeadMs,
-			onFrame: ({ payload, audioLevel }) => this.sendAgentFrame(payload, audioLevel),
+			onFrame: ({ payload, audioLevel, continuesSpeech }) => this.sendAgentFrame(payload, continuesSpeech, audioLevel),
 		});
 		this.pacer.onMark = (name) => this.sendToEndpoint({ event: 'mark', mark: { name } });
 		this.pacer.onError = (error) => this.runtime.logger.error('agent: failed to send a paced frame', error as Error);
@@ -324,6 +343,14 @@ export class AgentProxy extends Emitter {
 		this.isClosed = true;
 		this.endTalk();
 		this.pacer.close();
+		if (this.lateFrames > 0) {
+			// Waits of up to half a second inside a talk, with no silence sent: an agent that streams speech a
+			// little behind real time, or one that stops sending for short pauses where the contract asks for
+			// digital silence. Each moves the listener's playout later by its length.
+			this.runtime.logger.info(
+				`agent: ${this.lateFrames} frame(s) of agent audio came late within a talk, ${this.lateFramesMs} ms in total, and were stamped as contiguous`,
+			);
+		}
 		if (this.mixer) {
 			this.mixer.close();
 			const stats = this.mixer.stats;
@@ -835,6 +862,7 @@ export class AgentProxy extends Emitter {
 				break;
 			case 'clear': {
 				const dropped = this.pacer.clear();
+				this.dropSinceVoice = true;
 				this.runtime.logger.info(`agent: clear (barge-in), dropped ${dropped} queued frames`);
 				break;
 			}
@@ -935,7 +963,11 @@ export class AgentProxy extends Emitter {
 				merged.set(this.pendingReturnPcm);
 				merged.set(pcm, this.pendingReturnPcm.length);
 				this.pendingReturnPcm = merged;
-			} else if (!this.warnedReturnPcmFull) {
+			} else {
+				this.dropSinceVoice = true;
+				if (this.warnedReturnPcmFull) {
+					return;
+				}
 				this.warnedReturnPcmFull = true;
 				this.runtime.logger.warn(`agent: dropping agent audio while the encoder initialises (${MAX_PENDING_PCM_BYTES} bytes queued)`);
 				this.runtime.writeMetric({ name: 'agent_media_dropped', worker: 'opus-transcriber-proxy', errorType: 'encoder_pending' });
@@ -952,11 +984,14 @@ export class AgentProxy extends Emitter {
 			for (const frame of frames) {
 				// DTX frame: silence, not voice. Don't queue it — the pacer gap plus the RtpTimestamper's
 				// gap insertion produce true silence downstream, and the talk timer ends the talk.
-				if (!frame.inDtx) {
+				if (frame.inDtx) {
+					this.dropSinceVoice = true;
+				} else {
 					this.pushAgentFrame(frame.data, frame.audioLevel);
 				}
 			}
 		} catch (error) {
+			this.dropSinceVoice = true; // this audio is lost: what follows does not continue what preceded it
 			this.runtime.logger.error('agent: failed to encode return audio:', error);
 		}
 	}
@@ -988,6 +1023,7 @@ export class AgentProxy extends Emitter {
 	 */
 	private relayAgentOpus(packet: Uint8Array): void {
 		if (packet.length <= MAX_OPUS_DTX_PACKET_BYTES) {
+			this.dropSinceVoice = true;
 			return;
 		}
 		if (opusPacketDurationMs(packet) !== FRAME_DURATION_MS || packet.length > MAX_OPUS_PACKET_BYTES) {
@@ -1000,6 +1036,7 @@ export class AgentProxy extends Emitter {
 			return;
 		}
 		if (level !== undefined && level >= OPUS_SILENCE_LEVEL) {
+			this.dropSinceVoice = true;
 			return;
 		}
 		this.pushAgentFrame(packet, level);
@@ -1025,9 +1062,11 @@ export class AgentProxy extends Emitter {
 				this.warnedPacerFull = true;
 				this.runtime.logger.warn(`agent: more than ${MAX_QUEUED_AGENT_FRAMES} frames queued; dropping agent audio`);
 			}
+			this.dropSinceVoice = true;
 			return;
 		}
-		this.pacer.push({ payload, audioLevel });
+		this.pacer.push({ payload, audioLevel, continuesSpeech: !this.dropSinceVoice });
+		this.dropSinceVoice = false;
 	}
 
 	/** The agent broke the media contract: tell it why and end the session; a redial would only repeat it. */
@@ -1043,12 +1082,21 @@ export class AgentProxy extends Emitter {
 	}
 
 	/** Called by the pacer as each frame becomes due: stamp RTP timing and emit toward the bridge. */
-	private sendAgentFrame(payload: Uint8Array, audioLevel?: number): void {
+	private sendAgentFrame(payload: Uint8Array, continuesSpeech: boolean, audioLevel?: number): void {
 		const tag = this.agentTag;
 		if (tag === undefined) {
+			// Frames already queued behind this one were marked at their push, so the release notes the drop too.
+			this.dropSinceVoice = true;
+			this.droppedAtRelease = true;
 			return;
 		}
-		const { timestamp, sequenceNumber: rtpSequenceNumber, bufferAheadMs } = this.rtpTimestamper.nextFrameTimestamp();
+		const continues = continuesSpeech && !this.droppedAtRelease;
+		this.droppedAtRelease = false;
+		const { timestamp, sequenceNumber: rtpSequenceNumber, bufferAheadMs, lateMs } = this.rtpTimestamper.nextFrameTimestamp(continues);
+		if (lateMs > 0) {
+			this.lateFrames++;
+			this.lateFramesMs += lateMs;
+		}
 
 		if (!this.talkActive) {
 			this.talkActive = true;
@@ -1090,6 +1138,8 @@ export class AgentProxy extends Emitter {
 			return;
 		}
 		this.talkActive = false;
+		// The stop tells the bridge the agent went silent here: a frame after it starts a new run after a gap.
+		this.dropSinceVoice = true;
 		const tag = this.agentTag;
 		if (tag === undefined) {
 			return;

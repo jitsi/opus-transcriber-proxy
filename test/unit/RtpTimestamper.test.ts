@@ -18,17 +18,19 @@
  * Tests for RtpTimestamper — the RTP timestamp / sequence-number generator on the
  * translation return path (src/RtpTimestamper.ts).
  *
- * The OpenAI translation output is bursty and not real-time: a whole utterance can
- * arrive far faster than it plays, and successive utterances are separated by real
+ * A provider's output may be bursty (xAI: a whole phrase far faster than it plays;
+ * OpenAI: a 400 ms chunk at once), and successive utterances are separated by real
  * silence. These tests pin the behaviour the JVB return path depends on:
  *
  *  - the timestamp NEVER decreases, even when many frames are produced at the same
  *    wall-clock instant (a burst delivered faster than real time);
- *  - consecutive OpenAI chunks whose inter-arrival gap is shorter than the audio
+ *  - consecutive chunks whose inter-arrival gap is shorter than the audio
  *    already buffered for playout produce ONE continuous RTP timeline (no gap);
  *  - a wall-clock idle longer than the buffered media inserts a proportional jump
  *    in the RTP timestamp (a real pause is preserved, not collapsed);
  *  - jitter below the gap threshold is treated as contiguous;
+ *  - a frame the caller says continues the previous one's speech gets no gap for arriving
+ *    late, up to the late tolerance, and playout is re-anchored to its arrival;
  *  - the sequence number increments from 0 and wraps as a uint16.
  *
  * A fake clock is injected so every assertion is deterministic.
@@ -160,5 +162,61 @@ describe('RtpTimestamper', () => {
 			expect(timestamp).toBeGreaterThan(prev);
 			prev = timestamp;
 		}
+	});
+	describe('a frame that continues the previous one\'s speech', () => {
+		it('gets no gap for arriving late, and re-anchors playout to its arrival', () => {
+			const { t, set } = withClock();
+			set(0);
+			expect(t.nextFrameTimestamp().timestamp).toBe(0);
+			// Playout ended at 20; the next frame of the same speech arrives at 200, 180 ms late.
+			set(200);
+			const late = t.nextFrameTimestamp(true);
+			expect(late.timestamp).toBe(SAMPLES_PER_FRAME);
+			expect(late.bufferAheadMs).toBe(20);
+			expect(late.lateMs).toBe(180);
+			// Playout now runs from 200: a frame at 220 is on time, one at 400 without the flag is a gap from 240.
+			set(220);
+			expect(t.nextFrameTimestamp(true).timestamp).toBe(2 * SAMPLES_PER_FRAME);
+			set(400);
+			expect(t.nextFrameTimestamp().timestamp).toBe(3 * SAMPLES_PER_FRAME + 160 * 48);
+		});
+
+		it('is late at exactly the tolerance', () => {
+			const { t, set } = withClock();
+			set(0);
+			t.nextFrameTimestamp();
+			set(20 + 500);
+			expect(t.nextFrameTimestamp(true)).toMatchObject({ timestamp: SAMPLES_PER_FRAME, lateMs: 500 });
+		});
+
+		it('is a gap all the same beyond the late tolerance', () => {
+			const { t, set } = withClock();
+			set(0);
+			t.nextFrameTimestamp();
+			set(20 + 501);
+			const gap = t.nextFrameTimestamp(true);
+			expect(gap.timestamp).toBe(SAMPLES_PER_FRAME + 501 * 48);
+			expect(gap.lateMs).toBe(0);
+		});
+
+		it('honours a custom late tolerance', () => {
+			let now = 0;
+			const t = new RtpTimestamper({ now: () => now, lateToleranceMs: 150 });
+			t.nextFrameTimestamp();
+			now = 20 + 150;
+			expect(t.nextFrameTimestamp(true).timestamp).toBe(SAMPLES_PER_FRAME);
+			now += 20 + 151;
+			expect(t.nextFrameTimestamp(true).timestamp).toBe(2 * SAMPLES_PER_FRAME + 151 * 48);
+		});
+
+		it('changes nothing while the source is ahead of real time or within the jitter threshold', () => {
+			const { t, set } = withClock();
+			set(0);
+			t.nextFrameTimestamp();
+			set(100); // 80 ms late: under the threshold, contiguous either way, playout not re-anchored
+			expect(t.nextFrameTimestamp(true).timestamp).toBe(SAMPLES_PER_FRAME);
+			set(141); // playout ended at 40; 101 ms idle without the flag is a gap
+			expect(t.nextFrameTimestamp().timestamp).toBe(2 * SAMPLES_PER_FRAME + 101 * 48);
+		});
 	});
 });

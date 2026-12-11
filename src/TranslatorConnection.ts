@@ -15,15 +15,15 @@
  */
 
 import { RtpTimestamper, RTP_CLOCK_RATE, FRAME_DURATION_MS } from './RtpTimestamper';
-import { DEFAULT_PACE_LEAD_MS } from './translate/env';
 import { MediaPacer } from './MediaPacer';
 import { bytesToBase64, base64ToBytes } from './translate/base64';
 import { unrefTimer } from './translate/timers';
+import { DEFAULT_PACE_LEAD_MS, PACE_HOLD_MS, PACE_PASS_THROUGH_MS } from './translate/env';
 import { ChunkOrder } from './translate/chunkOrder';
 import { wireInteger } from './translate/wireInteger';
 import { markVoiceRefused, refusedVoiceOf } from './translate/voices';
 import type { IOpusDecoder } from './OpusDecoder/opusTypes';
-import type { IOpusEncoder, EncodedFrame } from './OpusEncoder/opusEncoderTypes';
+import type { IOpusEncoder } from './OpusEncoder/opusEncoderTypes';
 import type { IWebSocket, MetricBatcher, TranslationRuntime } from './translate/runtime';
 import { describeErrorFrame, describeParseFailure } from './errorFrame';
 import {
@@ -144,6 +144,14 @@ export interface TranslatorConnectionOptions {
 	onUsageReport?: (durationSeconds: number, targetLanguage: string) => void;
 }
 
+/** A voice frame on its way to the bridge: what `sendAudioFrame` needs of an `EncodedFrame`. */
+interface VoiceFrame {
+	data: Uint8Array;
+	audioLevel: number;
+	/** No silence in the provider's audio between the previous voice frame and this one. */
+	continuesSpeech: boolean;
+}
+
 export class TranslatorConnection {
 	private static connectionCounter = 0;
 	private connectionId: string;
@@ -199,12 +207,41 @@ export class TranslatorConnection {
 	private usageReportTimer?: ReturnType<typeof setInterval>;
 
 	private readonly rtpTimestamper: RtpTimestamper;
-	// Releases the encoded voice frames to the bridge at real time plus a small lead instead of as the provider
-	// delivers them. The providers stream faster than real time — xAI hands over each translated phrase, up to
+	// Releases the encoded voice frames to the bridge at real time plus a lead instead of as the provider
+	// delivers them. A provider may stream far faster than real time — xAI hands over each translated phrase, up to
 	// several seconds of audio, in one burst of a few hundred milliseconds — and a burst longer than a WebRTC
 	// client's jitter buffer (NetEQ: 200 packets, 4 s, by default) makes the client flush and lose part of the
 	// phrase, while the transcript arrives complete. Undefined when pacing is disabled (`paceLeadMs` 0).
-	private readonly pacer?: MediaPacer<EncodedFrame>;
+	//
+	// With no lead configured the pacer goes by what the stream does, not by which provider it is. It starts
+	// with a lead of PACE_PASS_THROUGH_MS, under which audio delivered at about real time (OpenAI: 400 ms chunks)
+	// is never held: the listener's jitter buffer then sees the chunks as they come and adapts to them, which
+	// hides a chunk that is a little late, where the same audio smoothed to a short lead is heard with breaks.
+	// When the stream runs over PACE_PASS_THROUGH_MS ahead of real time it is one that bursts, and the lead
+	// drops to DEFAULT_PACE_LEAD_MS until the stream has kept within PACE_PASS_THROUGH_MS for PACE_HOLD_MS:
+	// a provider that bursts every phrase stays paced, and a real-time stream that once delivered a backlog
+	// at once (after a stall on either side) goes back to passing through.
+	private readonly pacer?: MediaPacer<VoiceFrame>;
+	/** No lead was configured, so the pacer's lead follows the stream (see above). */
+	private adaptivePacing = false;
+	/** While the lead follows the stream: the time until which the stream is paced; 0 while it passes through. */
+	private pacedUntil = 0;
+	/** How often the stream went from passing through to paced, when it last did, and the time spent paced before that. */
+	private pacedEntries = 0;
+	private pacedSince = 0;
+	private pacedMsTotal = 0;
+	/** The pacer dropped queued frames since its last release: the next one released does not continue the last. */
+	private pacerDroppedSinceRelease = false;
+	// Whether the previous voice frame's speech was broken off since it came: the provider's audio held
+	// silence (a dropped DTX frame), a delta failed to encode, the talk ended, or no voice frame has come yet.
+	// A voice frame with this unset continues the previous one's speech. Where the provider sends its pauses
+	// as silence (OpenAI) that is exact. Where it sends nothing between phrases (xAI) a pause shorter than the
+	// talk timeout is taken for lateness too: it is still heard, as a wait for the late audio and not as
+	// marked silence. (A drop at the pacer's cap is tracked separately, pacerDroppedSinceRelease.)
+	private silenceSinceVoice = true;
+	/** Frames stamped as late and not as a pause (`RtpFrameTiming.lateMs`), and their total lateness; logged at close. */
+	private lateFrames = 0;
+	private lateFramesMs = 0;
 	private warnedPacerOverflow = false;
 	/** Frames the pacer dropped at its cap over the direction's life; reported at close. */
 	private pacerFramesDropped = 0;
@@ -295,18 +332,24 @@ export class TranslatorConnection {
 		this.provider = getTranslationProvider(options.provider ?? defaultTranslationProvider(runtime.config), runtime.config);
 		this.measureLatency = runtime.config.debug;
 		this.talkSilenceTimeoutMs = runtime.config.talkSilenceTimeoutMs ?? 350;
-		const paceLeadMs = runtime.config.paceLeadMs ?? DEFAULT_PACE_LEAD_MS;
-		// The timestamper keeps its default gap threshold with the pacer in front: paced frames reach it a full
-		// lead ahead of their playout, so an event-loop stall registers only as idle time beyond the lead, and
-		// the threshold absorbs a stall of up to the lead plus itself before a silence gap is spliced in.
+		const paceLeadMs = runtime.config.paceLeadMs ?? PACE_PASS_THROUGH_MS;
+		this.adaptivePacing = runtime.config.paceLeadMs === undefined;
+		// The timestamper keeps its default gap threshold with the pacer in front: frames reach it up to a lead
+		// ahead of their playout (a full lead while the pacer has a backlog, only the unplayed part of the
+		// current chunk for a stream passed through), so an event-loop stall registers only as idle time beyond
+		// that, and within a talk the late-speech rule covers up to its tolerance more.
 		this.rtpTimestamper = new RtpTimestamper();
 		if (paceLeadMs > 0) {
-			this.pacer = new MediaPacer<EncodedFrame>({
+			this.pacer = new MediaPacer<VoiceFrame>({
 				leadMs: paceLeadMs,
 				frameDurationMs: FRAME_DURATION_MS,
 				maxQueuedFrames: MAX_PACED_FRAMES,
 				overflowDropFrames: OVERFLOW_DROP_FRAMES,
-				onFrame: (frame) => this.sendAudioFrame(frame.data, frame.audioLevel),
+				onFrame: (frame) => {
+					const continuesSpeech = frame.continuesSpeech && !this.pacerDroppedSinceRelease;
+					this.pacerDroppedSinceRelease = false;
+					this.sendAudioFrame(frame.data, frame.audioLevel, continuesSpeech);
+				},
 			});
 			// One line for the first failure and a total at close: a deterministic throw would otherwise log
 			// once per released frame, 50 a second per direction, and 150 in a row at a close-time flush.
@@ -317,6 +360,7 @@ export class TranslatorConnection {
 				}
 			};
 			this.pacer.onOverflow = (dropped) => {
+				this.pacerDroppedSinceRelease = true;
 				this.pacerFramesDropped += dropped;
 				this.metricBatcher.increment({ name: 'translation_paced_frames_dropped', worker: 'opus-transcriber-proxy', errorType: 'overflow', count: dropped });
 				if (!this.warnedPacerOverflow) {
@@ -844,16 +888,26 @@ export class TranslatorConnection {
 							// inserts the real gap when voice resumes — so a live mic's continuous ambient/near-silent
 							// output no longer holds the talk open forever, and no silence packets are sent downstream.
 							if (frame.inDtx) {
+								this.silenceSinceVoice = true;
 								continue;
 							}
+							// Adjacent to the previous voice frame in the provider's audio: if it reaches the
+							// timestamper late, that is late delivery and not a pause (see sendAudioFrame).
+							const continuesSpeech = !this.silenceSinceVoice;
+							this.silenceSinceVoice = false;
 							if (this.pacer) {
-								this.pacer.push(frame);
+								this.pacer.push({ data: frame.data, audioLevel: frame.audioLevel, continuesSpeech });
+								if (this.adaptivePacing) {
+									this.followStream(this.pacer);
+								}
 							} else {
-								this.sendAudioFrame(frame.data, frame.audioLevel);
+								this.sendAudioFrame(frame.data, frame.audioLevel, continuesSpeech);
 							}
 						}
 					} catch (error) {
-						this.logError(`Failed to encode audio delta:`, error);
+						// The audio of this delta is lost: what follows it does not continue what preceded it.
+						this.silenceSinceVoice = true;
+						this.logError(`Failed to encode or forward audio delta:`, error);
 					}
 				}
 			}
@@ -929,16 +983,54 @@ export class TranslatorConnection {
 	}
 
 	/**
+	 * Set the pacer's lead from how far ahead of real time the stream runs (no lead was configured): pace a
+	 * stream that bursts, pass one through that keeps to about real time. Called after each push, so the
+	 * return to passing through happens on the first frame pushed after the hold has run out.
+	 */
+	private followStream(pacer: MediaPacer<VoiceFrame>): void {
+		const now = Date.now();
+		if (pacer.aheadMs > PACE_PASS_THROUGH_MS) {
+			if (this.pacedUntil === 0) {
+				pacer.setLeadMs(DEFAULT_PACE_LEAD_MS);
+				this.pacedSince = now;
+				// The first time at info, so a direction's log shows which kind of stream it carries; a stream
+				// with long gaps between its bursts goes back and forth, and those are counted at close.
+				const line =
+					`[${this.options.targetLanguage}] audio for tag ${this.localTag} is over ${PACE_PASS_THROUGH_MS} ms ahead of ` +
+					`real time: pacing it at ${DEFAULT_PACE_LEAD_MS} ms`;
+				if (this.pacedEntries++ === 0) this.runtime.logger.info(`[${this.connectionId}] ${line}`);
+				else this.log(line);
+			}
+			this.pacedUntil = now + PACE_HOLD_MS;
+		} else if (this.pacedUntil !== 0 && now >= this.pacedUntil) {
+			this.pacedUntil = 0;
+			this.pacedMsTotal += now - this.pacedSince;
+			pacer.setLeadMs(PACE_PASS_THROUGH_MS);
+			this.log(
+				`[${this.options.targetLanguage}] audio for tag ${this.localTag} has stayed within ${PACE_PASS_THROUGH_MS} ms of real time ` +
+					`for ${PACE_HOLD_MS / 1000} s: passing it through again`,
+			);
+		}
+	}
+
+	/**
 	 * Forward one encoded voice frame to the bridge: stamp it, open the talk if none is active, re-arm the
 	 * talk silence timer and emit it. Reached from the pacer's release (the normal path, at real time plus the
 	 * lead) or directly when pacing is disabled. DTX frames never get here.
 	 */
-	private sendAudioFrame(opusFrame: Uint8Array, audioLevel: number): void {
+	private sendAudioFrame(opusFrame: Uint8Array, audioLevel: number, continuesSpeech: boolean): void {
 		// The RtpTimestamper produces a monotonic RTP timestamp (inserting a real-silence gap when the
 		// source idled longer than the buffered media — e.g. across the DTX frames the caller dropped) and a
 		// uint16 RTP sequence number. JVB's Conference.handleMediaMessage reinterprets `media.chunk` as that
-		// 16-bit RTP sequence number.
-		const { timestamp, sequenceNumber: rtpSequenceNumber, bufferAheadMs } = this.rtpTimestamper.nextFrameTimestamp();
+		// 16-bit RTP sequence number. A frame that continues the previous one's speech (see silenceSinceVoice)
+		// gets no gap for arriving a little late: OpenAI streams about 400 ms chunks at about real time, and
+		// several times a minute one comes 100-200 ms after the audio before it has played out, which as a
+		// timestamp jump would be a hole in the middle of a word.
+		const { timestamp, sequenceNumber: rtpSequenceNumber, bufferAheadMs, lateMs } = this.rtpTimestamper.nextFrameTimestamp(continuesSpeech);
+		if (lateMs > 0) {
+			this.lateFrames++;
+			this.lateFramesMs += lateMs;
+		}
 
 		// First frame of a talk: emit the talk-start boundary at this frame's timestamp, and reset the run's
 		// mediaInfo accumulators. The end-of-utterance handler emits the matching talk-stop. Uses its own flag
@@ -952,11 +1044,11 @@ export class TranslatorConnection {
 		}
 		this.lastFrameTimestamp = timestamp;
 		this.talkBytes += opusFrame.length;
-		// (Re)arm the silence timer against the MEDIA playout, not frame arrival: the providers stream faster than
-		// real time (a 2 s utterance can arrive in ~200 ms), so the consumer is still playing out the buffered burst
-		// long after the last frame arrives. Wait until that buffered media would finish playing (bufferAheadMs) plus
-		// the silence margin before ending the talk. With the pacer in front, frames reach here at real time and
-		// bufferAheadMs stays within the lead; frames still queued in the pacer keep re-arming the timer as they
+		// (Re)arm the silence timer against the MEDIA playout, not frame arrival: a provider may deliver faster than
+		// real time (xAI: a phrase of several seconds in a few hundred ms; OpenAI: a 400 ms chunk at once), so the
+		// consumer is still playing out buffered audio after the last frame arrives. Wait until that buffered media would finish playing (bufferAheadMs) plus
+		// the silence margin before ending the talk. With the pacer in front, frames reach here at
+		// most the lead ahead of playout, so bufferAheadMs stays within about a second; frames still queued in the pacer keep re-arming the timer as they
 		// are released, so a talk cannot end while its audio is still waiting to go out.
 		this.armTalkSilenceTimer(bufferAheadMs);
 
@@ -1033,6 +1125,9 @@ export class TranslatorConnection {
 			return;
 		}
 		this.talkActive = false;
+		// The stop below tells the bridge the source went silent here, so a frame after it starts a new run
+		// after a gap, however soon it comes: it does not continue this talk's speech.
+		this.silenceSinceVoice = true;
 		// One past the end of the run: the last frame occupies [lastFrameTimestamp, lastFrameTimestamp + one frame),
 		// so its exclusive end (the next contiguous packet's timestamp) marks where the talk stops.
 		const stopTimestamp = this.lastFrameTimestamp + SAMPLES_PER_FRAME;
@@ -1132,6 +1227,26 @@ export class TranslatorConnection {
 				);
 			}
 			this.pacer.close();
+		}
+
+		if (this.lateFrames > 0) {
+			// Waits of up to half a second inside a talk, with no silence from the provider: a chunk delivered
+			// behind real time, or, on a provider that sends nothing between phrases, a short pause. A few a
+			// minute is OpenAI's normal delivery; one per chunk is a provider running slower than real time.
+			this.runtime.logger.info(
+				`[${this.connectionId}] [${this.options.targetLanguage}] tag ${this.localTag}: ${this.lateFrames} chunk(s) came late within a ` +
+					`talk, ${this.lateFramesMs} ms in total, and were stamped as contiguous`,
+			);
+		}
+		if (this.adaptivePacing && this.pacedEntries > 0) {
+			// With no lead configured: how the direction's audio was released. No line means it was passed
+			// through as it arrived throughout.
+			const pacedMs = this.pacedMsTotal + (this.pacedUntil !== 0 ? Date.now() - this.pacedSince : 0);
+			this.runtime.logger.info(
+				`[${this.connectionId}] [${this.options.targetLanguage}] tag ${this.localTag}: audio ran over ${PACE_PASS_THROUGH_MS} ms ahead of ` +
+					`real time and was paced ${this.pacedEntries} time(s), ${Math.round(pacedMs / 1000)} s in all` +
+					(this.pacedUntil !== 0 ? ' (paced at close)' : ' (passing through at close)'),
+			);
 		}
 
 		// Close any talk still in progress so a receiver isn't left believing the source is still sending after the

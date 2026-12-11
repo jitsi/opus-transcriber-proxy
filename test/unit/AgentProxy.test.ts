@@ -650,6 +650,103 @@ describe('AgentProxy', () => {
 		}
 	});
 
+	it('stamps agent speech that arrives late contiguously, and a pause the agent sent as a gap', async () => {
+		vi.useFakeTimers();
+		try {
+			const proxy = createProxy({ paceLeadMs: 20 });
+			const frames: any[] = [];
+			proxy.on('audioFrame', (data: any) => frames.push(data));
+			const dtx: boolean[] = [];
+			encoder.encodeFrame.mockImplementation(() => [{ data: new Uint8Array([9, 9]), inDtx: dtx.shift() ?? false, audioLevel: 40 }]);
+			await settle();
+			bridgeWs.receive({ event: 'sources', exports: [], requests: ['agent1-a0'] });
+			endpointWs.fire('open', {});
+			await settle();
+
+			endpointWs.receive({ event: 'media', media: { payload: PCM_B64 } });
+			await vi.advanceTimersByTimeAsync(170); // the next 20 ms of the same speech is 150 ms late
+			endpointWs.receive({ event: 'media', media: { payload: PCM_B64 } });
+			await vi.advanceTimersByTimeAsync(20);
+			expect(frames.length).toBe(2);
+			expect(frames[1].timestamp - frames[0].timestamp).toBe(960);
+
+			dtx.push(true); // silence from the agent, dropped; what follows it is after a pause
+			endpointWs.receive({ event: 'media', media: { payload: PCM_B64 } });
+			await vi.advanceTimersByTimeAsync(150);
+			endpointWs.receive({ event: 'media', media: { payload: PCM_B64 } });
+			await vi.advanceTimersByTimeAsync(20);
+			expect(frames.length).toBe(3);
+			expect(frames[2].timestamp - frames[1].timestamp).toBeGreaterThan(960 + 100 * 48);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('starts after a gap what the agent says after a barge-in, however soon it comes', async () => {
+		vi.useFakeTimers();
+		try {
+			const proxy = createProxy({ paceLeadMs: 20 });
+			const frames: any[] = [];
+			proxy.on('audioFrame', (data: any) => frames.push(data));
+			encoder.encodeFrame.mockImplementation(() => [{ data: new Uint8Array([9, 9]), inDtx: false, audioLevel: 40 }]);
+			await settle();
+			bridgeWs.receive({ event: 'sources', exports: [], requests: ['agent1-a0'] });
+			endpointWs.fire('open', {});
+			await settle();
+
+			endpointWs.receive({ event: 'media', media: { payload: PCM_B64 } });
+			await vi.advanceTimersByTimeAsync(20);
+			endpointWs.receive({ event: 'clear' });
+			await vi.advanceTimersByTimeAsync(150);
+			endpointWs.receive({ event: 'media', media: { payload: PCM_B64 } }); // a new answer, not the old one late
+			await vi.advanceTimersByTimeAsync(20);
+			expect(frames.length).toBe(2);
+			expect(frames[1].timestamp - frames[0].timestamp).toBeGreaterThan(960 + 100 * 48);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('starts a new talk after a gap for a frame that comes once the talk has ended, and after audio lost to the encoder', async () => {
+		vi.useFakeTimers();
+		try {
+			const proxy = createProxy({ paceLeadMs: 20 });
+			const frames: any[] = [];
+			const starts: any[] = [];
+			proxy.on('audioFrame', (data: any) => frames.push(data));
+			proxy.on('talkStart', (data: any) => starts.push(data));
+			const voice = () => [{ data: new Uint8Array([9, 9]), inDtx: false, audioLevel: 40 }];
+			encoder.encodeFrame.mockImplementation(voice);
+			await settle();
+			bridgeWs.receive({ event: 'sources', exports: [], requests: ['agent1-a0'] });
+			endpointWs.fire('open', {});
+			await settle();
+			const send = () => endpointWs.receive({ event: 'media', media: { payload: PCM_B64 } });
+
+			// The talk timeout (350 ms) is shorter than the late tolerance (500 ms).
+			send();
+			await vi.advanceTimersByTimeAsync(420);
+			send();
+			await vi.advanceTimersByTimeAsync(20);
+			expect(starts.length).toBe(2);
+			expect(frames[1].timestamp - frames[0].timestamp).toBeGreaterThan(960 + 300 * 48);
+
+			// A frame the encoder lost, then one 150 ms late: it does not continue what came before the loss.
+			encoder.encodeFrame.mockImplementation(() => {
+				throw new Error('encode failed');
+			});
+			send();
+			encoder.encodeFrame.mockImplementation(voice);
+			await vi.advanceTimersByTimeAsync(150);
+			send();
+			await vi.advanceTimersByTimeAsync(20);
+			expect(frames.length).toBe(3);
+			expect(frames[2].timestamp - frames[1].timestamp).toBeGreaterThan(960 + 100 * 48);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it('encodes customer audio and emits it with talk boundaries on the agent tag', async () => {
 		const proxy = createProxy();
 		const frames: any[] = [];
@@ -747,6 +844,37 @@ describe('AgentProxy', () => {
 
 			expect(frames.length).toBe(0);
 			expect(bridgeWs.closed).toBe(false);
+		});
+
+		it('stamps a late packet of the same speech contiguously, and a packet after a DTX packet as a gap', async () => {
+			vi.useFakeTimers(); // before the proxy exists: its timestamper takes the clock at construction
+			try {
+				const proxy = await openOpusProxy();
+				const frames: any[] = [];
+				proxy.on('audioFrame', (data: any) => frames.push(data));
+				const send = (packet: Buffer) => endpointWs.receive({ event: 'media', media: { payload: packet.toString('base64') } });
+				send(OPUS_20MS);
+				await vi.advanceTimersByTimeAsync(170);
+				send(OPUS_20MS);
+				await vi.advanceTimersByTimeAsync(20);
+				expect(frames.length).toBe(2);
+				expect(frames[1].timestamp - frames[0].timestamp).toBe(960);
+
+				expect(runtime.logger.info).not.toHaveBeenCalledWith(expect.stringMatching(/came late within a talk/));
+
+				send(Buffer.from([0xf8])); // DTX: the agent paused
+				await vi.advanceTimersByTimeAsync(150);
+				send(OPUS_20MS);
+				await vi.advanceTimersByTimeAsync(20);
+				expect(frames.length).toBe(3);
+				expect(frames[2].timestamp - frames[1].timestamp).toBeGreaterThan(960 + 100 * 48);
+
+				// The one frame taken as late is counted, and said when the session ends.
+				bridgeWs.fire('close', { code: 1000, reason: '', wasClean: true });
+				expect(runtime.logger.info).toHaveBeenCalledWith(expect.stringMatching(/1 frame\(s\) of agent audio came late within a talk, 150 ms in total/));
+			} finally {
+				vi.useRealTimers();
+			}
 		});
 
 		it('forwards a participant packet whose chunk and timestamp are decimal strings, as numbers', async () => {

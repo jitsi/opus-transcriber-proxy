@@ -26,11 +26,12 @@
  * default) overflows and flushes, so the listener hears only part of the burst while the
  * transcript, which travels over signalling, arrives complete. The pacer holds encoded frames in
  * a queue and releases one frame per `frameDurationMs` (default 20 ms) of wall-clock time, allowing
- * at most `leadMs` of media to be in flight ahead of real time (a small cushion against scheduler
- * jitter). The lead is never less than one frame: with less, no frame could ever fit the budget and
+ * at most the lead (`leadMs`, changeable with `setLeadMs`) of media to be in flight ahead of real
+ * time. A short lead is a cushion against scheduler jitter; an owner may set a long one to pass a
+ * stream that keeps to about real time through unheld. The lead is never less than one frame: with less, no frame could ever fit the budget and
  * nothing would be released; a negative lead is a construction error.
- * `clear()` drops every queued frame (queued marks are flushed, see below) — only the ≤ `leadMs`
- * already released can still play out downstream.
+ * `clear()` drops every queued frame (queued marks are flushed, see below) — only what was already
+ * released (at most the lead in force when it went out) can still play out downstream.
  *
  * `mark(name)` enqueues a playback checkpoint behind the audio queued so far; `onMark` fires when
  * the queue drains past it (approximately when that audio has been *sent*, not when remote
@@ -42,7 +43,7 @@
  * strand the rest of the queue (nor, at close, abort the owner's teardown). Without an `onError`
  * the throw propagates as it would from any callback, and the rest of the queue waits for the
  * next push. `onOverflow` is not guarded: it runs inside `push`, which has a caller. A callback
- * may call back into the pacer (`push`, `clear`, `close`); a release loop checks `closed` before
+ * may call back into the pacer (`push`, `clear`, `close`, `setLeadMs`); a release loop checks `closed` before
  * each item, so a close from inside a callback ends the loop.
  *
  * Used by `AgentProxy` (the agent's return path) and `TranslatorConnection` (translated audio).
@@ -58,7 +59,8 @@ export interface MediaPacerOptions<F> {
 	/** A frame is due to be sent to the bridge. The pacer's one output. */
 	onFrame: (frame: F) => void;
 	/**
-	 * How much media (ms) may be released ahead of real time. Default 200. Must not be negative (a
+	 * The initial lead: how much media (ms) may be released ahead of real time. Default 200; see
+	 * `setLeadMs`. Must not be negative (a
 	 * RangeError); 0 and anything below one frame (`frameDurationMs`) are raised to one frame, see the
 	 * class doc. "Pacing off" is the owner's decision (no pacer), not a lead of 0.
 	 */
@@ -92,7 +94,7 @@ type QueueItem<F> = { kind: 'frame'; frame: F } | { kind: 'mark'; name: string }
  * `F` is whatever the owner queues per 20 ms frame; the pacer only counts and releases them.
  */
 export class MediaPacer<F> {
-	private readonly leadMs: number;
+	private leadMs: number;
 	private readonly frameDurationMs: number;
 	private readonly maxQueuedFrames: number | undefined;
 	private readonly overflowDropFrames: number;
@@ -204,6 +206,15 @@ export class MediaPacer<F> {
 		return frames;
 	}
 
+	/**
+	 * How far ahead of real time (ms) the media handed to the pacer runs: what was released and has not yet
+	 * played out, plus what is still queued. What the source's delivery looks like, whatever the lead.
+	 */
+	get aheadMs(): number {
+		const inFlight = this.playoutEndWall === undefined ? 0 : Math.max(0, this.playoutEndWall - this.now());
+		return inFlight + this.frameCount * this.frameDurationMs;
+	}
+
 	/** The number of frames currently queued (not yet released). */
 	get queuedFrames(): number {
 		return this.frameCount;
@@ -251,6 +262,21 @@ export class MediaPacer<F> {
 		this.queue = [];
 		this.frameCount = 0;
 		this.stopTimer();
+	}
+
+	/**
+	 * Change the lead for what is released from now on. Media already released stays released: after a
+	 * shorter lead nothing more goes out until playout has come within it; after a longer one the queue is
+	 * released up to it at once. A lead under one frame is raised to one, as in the constructor.
+	 */
+	setLeadMs(leadMs: number): void {
+		if (!(leadMs >= 0)) {
+			throw new RangeError(`MediaPacer: leadMs must be a non-negative number, got ${leadMs}`);
+		}
+		this.leadMs = Math.max(leadMs, this.frameDurationMs);
+		if (this.closed) return;
+		this.stopTimer(); // its wait was worked out from the old lead
+		this.drain();
 	}
 
 	private stopTimer(): void {

@@ -24,13 +24,19 @@
 // - OpenAI (/v1/realtime/translations, gpt-realtime-translate): the session is configured on socket
 //   open and audio flows at once; the only session field accepted is the target language; there is no
 //   transcript-done event (finals are the concatenated deltas, emitted at the talk-stop silence) and
-//   the target language must be one of a fixed list.
+//   the target language must be one of a fixed list; the output audio is one continuous stream in
+//   chunks at about real time.
 // - xAI (/v1/realtime/translations, grok-realtime-translation-fast): the server first sends
 //   `session.created`, the client answers `session.update`, and audio may flow only after
 //   `session.updated`; `session.output_transcript.updated` is a per-segment FINAL (its `text` equals
 //   the concatenated deltas, measured); any BCP-47 tag is accepted; the session is closed by the
 //   server after ~5 min without client frames and billed on wall-clock time, idle included, so an
-//   idle direction is closed proactively (`defaultIdleCloseMs`) and reopened on the next frame.
+//   idle direction is closed proactively (`defaultIdleCloseMs`) and reopened on the next frame; the
+//   output audio is one burst per phrase, far ahead of real time.
+//
+// How a provider delivers its output audio is deliberately not in the spec: the connection paces and
+// stamps it by what the stream does (see `TranslationRuntimeConfig.paceLeadMs`), so a new provider needs
+// no tuning here.
 
 import type { TranslationRuntimeConfig } from './runtime';
 import { isValidTargetLanguage } from '../textTranslate/TextTranslator';

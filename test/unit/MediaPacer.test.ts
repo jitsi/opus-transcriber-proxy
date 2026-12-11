@@ -340,4 +340,65 @@ describe('MediaPacer', () => {
 		expect(pacer.clear()).toBe(2);
 		expect(pacer.queuedFrames).toBe(0);
 	});
+
+	it('aheadMs is the media released and not yet played out plus what is queued', () => {
+		const { pacer, advance, advanceFrames } = manualPacer(200);
+		expect(pacer.aheadMs).toBe(0);
+		for (let i = 0; i < 30; i++) pacer.push(frame(i)); // 600 ms at once: 200 released, 400 queued
+		expect(pacer.aheadMs).toBe(600);
+		advance(100);
+		expect(pacer.aheadMs).toBe(500);
+		advanceFrames(100);
+		expect(pacer.aheadMs).toBe(0);
+	});
+
+	it('aheadMs counts frames and not marks, and follows clear and flush', () => {
+		const cleared = manualPacer(200);
+		for (let i = 0; i < 30; i++) cleared.pacer.push(frame(i));
+		cleared.pacer.mark('a');
+		expect(cleared.pacer.aheadMs).toBe(600);
+		cleared.pacer.clear(); // the queue goes; what was released is still playing out
+		expect(cleared.pacer.aheadMs).toBe(200);
+		cleared.advance(300);
+		expect(cleared.pacer.aheadMs).toBe(0);
+
+		const flushed = manualPacer(200);
+		for (let i = 0; i < 30; i++) flushed.pacer.push(frame(i));
+		flushed.pacer.flush(); // everything released at once: all of it is in flight
+		expect(flushed.pacer.aheadMs).toBe(600);
+	});
+
+	describe('setLeadMs', () => {
+		it('a shorter lead releases nothing more until playout has come within it', () => {
+			const { pacer, released, advance } = manualPacer(1000);
+			for (let i = 0; i < 100; i++) pacer.push(frame(i));
+			expect(released).toHaveLength(50);
+			pacer.setLeadMs(200);
+			advance(800);
+			expect(released).toHaveLength(50);
+			advance(20);
+			expect(released).toHaveLength(51);
+			advance(100);
+			expect(released).toHaveLength(56);
+		});
+
+		it('a longer lead releases the queue up to it at once', () => {
+			const { pacer, released } = manualPacer(100);
+			for (let i = 0; i < 100; i++) pacer.push(frame(i));
+			expect(released).toHaveLength(5);
+			pacer.setLeadMs(1000);
+			expect(released).toHaveLength(50);
+		});
+
+		it('refuses a negative lead and raises one under a frame to a frame', () => {
+			const { pacer, released } = manualPacer(100);
+			expect(() => pacer.setLeadMs(-1)).toThrow(RangeError);
+			pacer.setLeadMs(0);
+			for (let i = 0; i < 10; i++) pacer.push(frame(i));
+			expect(released).toHaveLength(1);
+			pacer.close();
+			pacer.setLeadMs(1000);
+			expect(released).toHaveLength(1);
+		});
+	});
 });

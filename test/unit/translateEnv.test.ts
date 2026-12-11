@@ -21,7 +21,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { DEFAULT_PACE_LEAD_MS, parseIntOr, parseIntOrUndefined, parsePaceLeadMs } from '../../src/translate/env';
+import { DEFAULT_PACE_LEAD_MS, parseIntOr, parseIntOrUndefined, parsePaceLeadMs, parseTranslationPaceLeadMs } from '../../src/translate/env';
 
 describe('parseIntOr / parseIntOrUndefined', () => {
 	it('fall back on unset and non-numeric values', () => {
@@ -58,7 +58,7 @@ describe('parsePaceLeadMs', () => {
 		for (const v of ['abc', '200ms', '1.5']) {
 			const { result, warnings } = parse(v);
 			expect(result).toBe(DEFAULT_PACE_LEAD_MS);
-			expect(warnings).toEqual([expect.stringMatching(new RegExp(`TRANSLATION_PACE_LEAD_MS=${v.replace('.', '\\.')} is not a whole number`))]);
+			expect(warnings).toEqual([expect.stringMatching(new RegExp(`AGENT_PACE_LEAD_MS=${v.replace('.', '\\.')} is not a whole number`))]);
 		}
 	});
 
@@ -86,5 +86,32 @@ describe('parsePaceLeadMs', () => {
 		const { result, warnings } = parse('5000');
 		expect(result).toBe(5000);
 		expect(warnings).toEqual([expect.stringMatching(/jitter buffer/)]);
+	});
+});
+
+describe('parseTranslationPaceLeadMs', () => {
+	const parse = (value: string | undefined) => {
+		const warnings: string[] = [];
+		const result = parseTranslationPaceLeadMs(value, (m) => warnings.push(m));
+		return { result, warnings };
+	};
+
+	it('is undefined when unset or empty, so the connection goes by the stream', () => {
+		expect(parse(undefined)).toEqual({ result: undefined, warnings: [] });
+		expect(parse('')).toEqual({ result: undefined, warnings: [] });
+	});
+
+	it('takes a set value as parsePaceLeadMs does', () => {
+		expect(parse('0')).toEqual({ result: 0, warnings: [] });
+		expect(parse('600')).toEqual({ result: 600, warnings: [] });
+		expect(parse('10').result).toBe(20);
+	});
+
+	it('warns and leaves the lead unset for a value it refuses', () => {
+		expect(parse('abc')).toEqual({
+			result: undefined,
+			warnings: [expect.stringMatching(/^TRANSLATION_PACE_LEAD_MS=abc is not a whole number of milliseconds; using the default \(audio up to 1000 ms ahead .* paced at 200\)/)],
+		});
+		expect(parse('-200')).toEqual({ result: undefined, warnings: [expect.stringMatching(/negative; using the default \(audio up to 1000 ms ahead/)] });
 	});
 });

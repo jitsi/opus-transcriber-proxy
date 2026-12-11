@@ -38,4 +38,16 @@ describe('createNodeTranslationRuntime', () => {
 		const { createNodeTranslationRuntime } = await import('../../src/translate/nodeRuntime');
 		expect(createNodeTranslationRuntime().config.xaiVoices).toBeUndefined();
 	});
+	it('leaves paceLeadMs unset when TRANSLATION_PACE_LEAD_MS is unset or refused, so the connection goes by the stream', async () => {
+		const { createNodeTranslationRuntime } = await import('../../src/translate/nodeRuntime');
+		expect(createNodeTranslationRuntime().config.paceLeadMs).toBeUndefined();
+		vi.stubEnv('TRANSLATION_PACE_LEAD_MS', 'abc');
+		expect(createNodeTranslationRuntime().config.paceLeadMs).toBeUndefined();
+	});
+
+	it('takes a set TRANSLATION_PACE_LEAD_MS', async () => {
+		vi.stubEnv('TRANSLATION_PACE_LEAD_MS', '600');
+		const { createNodeTranslationRuntime } = await import('../../src/translate/nodeRuntime');
+		expect(createNodeTranslationRuntime().config.paceLeadMs).toBe(600);
+	});
 });
