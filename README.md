@@ -211,10 +211,10 @@ addition to the session, and it must not stop transcription.
 | `TEXT_TRANSLATION_INCLUDE_SPEAKERS` | `true` | Send a speaker label with each turn (`Speaker 1`, `Speaker 2`). The label is a per-session number, not a display name. The proxy always removes the label from the translated text. Set this to `false` to keep the label out of the request also |
 | `TEXT_TRANSLATION_TIMEOUT_MS` | `10000` | Timeout for one translation request. The proxy discards a translation that is too late |
 | `TEXT_TRANSLATION_TEMPERATURE` | (unset) | `temperature` for the LLM providers. Unset means the model default, which is 1. A value of `0` makes the translations more repeatable, but the GPT-5 and Grok 4 model families reject a value that is not 1 |
-| `TEXT_TRANSLATION_REASONING_EFFORT` | (unset) | `reasoning_effort` for the `openai` and `xai` providers. Use it if the configured model does reasoning by default |
+| `TEXT_TRANSLATION_REASONING_EFFORT` | `none` for the built-in native OpenAI model; otherwise unset | `reasoning_effort` for the `openai` and `xai` providers. An explicit value overrides the default |
 | `TEXT_TRANSLATION_MAX_OUTPUT_TOKENS` | (unset) | `max_completion_tokens` for the `openai` and `xai` providers. Be careful: a reasoning model can use a small limit for reasoning tokens only, and then return no text |
 | `TEXT_TRANSLATION_OPENAI_API_KEY` | (falls back to `OPENAI_API_KEY`) | Key for the `openai` provider |
-| `TEXT_TRANSLATION_OPENAI_MODEL` | `gpt-4o-mini` | Model for the `openai` provider. Measured against the API: 0.5 s to 1.2 s for one translation, and no reasoning tokens. `gpt-5-nano` costs less per token, but it used ~750 reasoning tokens for the same prompt (~6 s) |
+| `TEXT_TRANSLATION_OPENAI_MODEL` | `gpt-6-luna` (native), `gpt-4o-mini` (custom URL) | Model for the `openai` provider. OpenAI [retires `gpt-4o-mini` on January 14, 2027](https://developers.openai.com/api/docs/deprecations). If you explicitly pinned it against OpenAI, update the model and set `TEXT_TRANSLATION_REASONING_EFFORT=none` for non-reasoning Luna requests |
 | `TEXT_TRANSLATION_OPENAI_URL` | `https://api.openai.com/v1/chat/completions` | Endpoint for the `openai` provider |
 | `TEXT_TRANSLATION_XAI_API_KEY` | (falls back to `XAI_API_KEY`) | Key for the `xai` provider |
 | `TEXT_TRANSLATION_XAI_MODEL` | `grok-4.20-0309-non-reasoning` | Model for the `xai` provider. This is the variant that does no reasoning. The Grok 4 reasoning models used 3 s to 17 s for one translation |

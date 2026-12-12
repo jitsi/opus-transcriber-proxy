@@ -69,6 +69,48 @@ describe('config', () => {
 		process.env = { ...originalEnv };
 	});
 
+	describe('OpenAI transcript translation defaults', () => {
+		const nativeUrl = 'https://api.openai.com/v1/chat/completions';
+		const customUrl = 'https://gateway.example.test/v1/chat/completions';
+
+		it.each([
+			['uses Luna without reasoning on the native endpoint', '', '', '', nativeUrl, 'gpt-6-luna', 'none'],
+			['handles an explicitly configured native URL', nativeUrl, '', '', nativeUrl, 'gpt-6-luna', 'none'],
+			['keeps an explicit model', '', 'gpt-4o-mini', '', nativeUrl, 'gpt-4o-mini', undefined],
+			['keeps the operator’s reasoning effort', '', '', 'low', nativeUrl, 'gpt-6-luna', 'low'],
+			['preserves the implicit model on a custom endpoint', customUrl, '', '', customUrl, 'gpt-4o-mini', undefined],
+			['keeps a custom endpoint and model', customUrl, 'local-model', '', customUrl, 'local-model', undefined],
+		])('%s', async (_name, url, model, effort, expectedUrl, expectedModel, expectedEffort) => {
+			vi.stubEnv('TEXT_TRANSLATION_OPENAI_URL', url);
+			vi.stubEnv('TEXT_TRANSLATION_OPENAI_MODEL', model);
+			vi.stubEnv('TEXT_TRANSLATION_REASONING_EFFORT', effort);
+			vi.stubEnv('TEXT_TRANSLATION_OPENAI_API_KEY', 'test-key');
+			const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(Response.json({
+				choices: [{ message: { content: 'Bonjour' } }],
+			}));
+			vi.stubGlobal('fetch', fetch);
+			try {
+				const { createTextTranslator } = await import('../../src/textTranslate/factory');
+				expect(await createTextTranslator('openai').translate({
+					targetLanguage: 'fr',
+					history: [],
+					turn: { text: 'Hello' },
+				})).toBe('Bonjour');
+				const [sentUrl, init] = fetch.mock.calls[0]!;
+				expect(sentUrl).toBe(expectedUrl);
+				const body = JSON.parse(String(init?.body));
+				expect(body.model).toBe(expectedModel);
+				if (expectedEffort === undefined) {
+					expect(body).not.toHaveProperty('reasoning_effort');
+				} else {
+					expect(body.reasoning_effort).toBe(expectedEffort);
+				}
+			} finally {
+				vi.unstubAllGlobals();
+			}
+		});
+	});
+
 	describe('Environment Variable Parsing', () => {
 		it('should parse integer values with defaults', async () => {
 			vi.stubEnv('PORT', '3000');

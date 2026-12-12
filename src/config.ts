@@ -204,6 +204,12 @@ function parseAndValidateTags(value: string | undefined): string[] {
 
 export type Provider = 'openai' | 'openai_custom' | 'gemini' | 'deepgram' | 'xai' | 'mistral' | 'dummy';
 
+const nativeOpenAITextTranslationUrl = 'https://api.openai.com/v1/chat/completions';
+const openAITextTranslationUrl = process.env.TEXT_TRANSLATION_OPENAI_URL || nativeOpenAITextTranslationUrl;
+const configuredOpenAITextTranslationModel = process.env.TEXT_TRANSLATION_OPENAI_MODEL;
+const useNativeOpenAITextTranslationDefault =
+	openAITextTranslationUrl === nativeOpenAITextTranslationUrl && !configuredOpenAITextTranslationModel;
+
 export const config = {
 	// Provider priority list (comma-separated, first available is default)
 	// Example: "openai,gemini,deepgram" means try openai first, then gemini, then deepgram
@@ -458,11 +464,13 @@ export const config = {
 		// translation separately or to use a key with different scopes.
 		openai: {
 			apiKey: process.env.TEXT_TRANSLATION_OPENAI_API_KEY || process.env.OPENAI_API_KEY || '',
-			url: process.env.TEXT_TRANSLATION_OPENAI_URL || 'https://api.openai.com/v1/chat/completions',
-			// Measured against the real API with the production prompt: ~0.5-0.9s per translation and
-			// no reasoning tokens. gpt-5-nano spends ~750 reasoning tokens on the same prompt (~6s),
-			// so it is a poor default despite the lower per-token price.
-			model: process.env.TEXT_TRANSLATION_OPENAI_MODEL || 'gpt-4o-mini',
+			url: openAITextTranslationUrl,
+			// OpenAI retires gpt-4o-mini on Jan 14, 2027. Keep the old default on
+			// custom endpoints, where the same model name can identify a different backend.
+			model: configuredOpenAITextTranslationModel || (useNativeOpenAITextTranslationDefault ? 'gpt-6-luna' : 'gpt-4o-mini'),
+			// These are short, already-final transcripts. Keep the built-in native default
+			// non-reasoning rather than spending latency and output tokens on reasoning.
+			defaultReasoningEffort: useNativeOpenAITextTranslationDefault ? 'none' : undefined,
 		},
 		xai: {
 			apiKey: process.env.TEXT_TRANSLATION_XAI_API_KEY || process.env.XAI_API_KEY || '',
