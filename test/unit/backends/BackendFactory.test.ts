@@ -91,7 +91,6 @@ describe('BackendFactory', () => {
 		delete process.env.OPENAI_MODEL;
 		delete process.env.OPENAI_TRANSCRIPTION_PROMPT;
 		delete process.env.GEMINI_MODEL;
-		delete process.env.GEMINI_TRANSCRIPTION_PROMPT;
 		delete process.env.DEEPGRAM_MODEL;
 	});
 
@@ -195,7 +194,6 @@ describe('BackendFactory', () => {
 
 		it('should return Gemini config', async () => {
 			vi.stubEnv('GEMINI_MODEL', 'gemini-2.0');
-			vi.stubEnv('GEMINI_TRANSCRIPTION_PROMPT', 'Transcribe audio');
 
 			const { getBackendConfig } = await import('../../../src/backends/BackendFactory');
 
@@ -203,7 +201,7 @@ describe('BackendFactory', () => {
 
 			expect(config).toEqual({
 				language: undefined,
-				prompt: 'Transcribe audio',
+				prompt: undefined,
 				model: 'gemini-2.0',
 			});
 		});

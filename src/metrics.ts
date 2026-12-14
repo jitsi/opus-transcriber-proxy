@@ -50,6 +50,7 @@ export type MetricName =
 	| 'backend_audio_sent'
 	| 'openai_api_error'
 	| 'gemini_api_error'
+	| 'gemini_connection_rotated'
 	| 'deepgram_api_error'
 	| 'xai_api_error'
 	| 'mistral_api_error'

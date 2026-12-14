@@ -55,6 +55,9 @@ describe('config', () => {
 		delete process.env.DEEPGRAM_PUNCTUATE;
 		delete process.env.DEEPGRAM_DIARIZE;
 		delete process.env.GEMINI_MODEL;
+		delete process.env.GEMINI_LANGUAGE_CODES;
+		delete process.env.GEMINI_CUSTOM_VOCABULARY;
+		delete process.env.GEMINI_ROTATE_AFTER_MS;
 		delete process.env.GEMINI_TRANSCRIPTION_PROMPT;
 		delete process.env.ENABLE_AGENT;
 		delete process.env.AGENT_PROVISIONING_URL;
@@ -340,6 +343,58 @@ describe('config', () => {
 				expect(configWarnings).toEqual([expect.stringContaining('AGENT_DIAL_TIMEOUT_MS')]);
 				warn.mockRestore();
 			}
+		});
+	});
+
+	describe('gemini', () => {
+		it('splits the language codes and the vocabulary, and rotates after 480 s by default', async () => {
+			process.env.GEMINI_LANGUAGE_CODES = ' en-US, bg-BG ,';
+			process.env.GEMINI_CUSTOM_VOCABULARY = 'Jitsi, jicofo,,';
+			const { config, configWarnings } = await import('../../src/config');
+			expect(config.gemini.languageCodes).toEqual(['en-US', 'bg-BG']);
+			expect(config.gemini.customVocabulary).toEqual(['Jitsi', 'jicofo']);
+			expect(config.gemini.rotateAfterMs).toBe(480_000);
+			expect(configWarnings).toEqual([]);
+		});
+
+		it('keeps the first 1000 vocabulary terms, with one warning', async () => {
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			process.env.GEMINI_CUSTOM_VOCABULARY = Array.from({ length: 1001 }, (_, i) => `term${i}`).join(',');
+			const { config, configWarnings } = await import('../../src/config');
+			expect(config.gemini.customVocabulary).toHaveLength(1000);
+			expect(config.gemini.customVocabulary.at(-1)).toBe('term999');
+			expect(configWarnings).toEqual([expect.stringContaining('1001 terms')]);
+			warn.mockRestore();
+		});
+
+		it('moves GEMINI_ROTATE_AFTER_MS into 60000..500000, keeps 0, and ignores a value that is not a whole number', async () => {
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			const cases: [string, number, boolean][] = [
+				['0', 0, false],
+				['300000', 300_000, false],
+				['8m', 480_000, true],
+				['1e6', 480_000, true],
+				['-5', 480_000, true],
+				['5', 60_000, true],
+				['540000', 500_000, true],
+				['99999999999', 500_000, true],
+			];
+			for (const [raw, expected, warns] of cases) {
+				vi.resetModules();
+				process.env.GEMINI_ROTATE_AFTER_MS = raw;
+				const { config, configWarnings } = await import('../../src/config');
+				expect(config.gemini.rotateAfterMs, raw).toBe(expected);
+				expect(configWarnings.some((w) => w.startsWith('GEMINI_ROTATE_AFTER_MS')), raw).toBe(warns);
+			}
+			warn.mockRestore();
+		});
+
+		it('warns that GEMINI_TRANSCRIPTION_PROMPT is ignored', async () => {
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			process.env.GEMINI_TRANSCRIPTION_PROMPT = 'Transcribe this';
+			const { configWarnings } = await import('../../src/config');
+			expect(configWarnings).toEqual([expect.stringContaining('GEMINI_TRANSCRIPTION_PROMPT')]);
+			warn.mockRestore();
 		});
 	});
 
@@ -650,13 +705,11 @@ describe('config', () => {
 		it('should load Gemini configuration', async () => {
 			vi.stubEnv('GEMINI_API_KEY', 'test-gemini-key');
 			vi.stubEnv('GEMINI_MODEL', 'gemini-2.0');
-			vi.stubEnv('GEMINI_TRANSCRIPTION_PROMPT', 'Custom gemini prompt');
 
 			const { config } = await import('../../src/config');
 
 			expect(config.gemini.apiKey).toBe('test-gemini-key');
 			expect(config.gemini.model).toBe('gemini-2.0');
-			expect(config.gemini.transcriptionPrompt).toBe('Custom gemini prompt');
 		});
 	});
 });

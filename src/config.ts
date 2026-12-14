@@ -174,6 +174,56 @@ function positiveMs(name: string, raw: string | undefined, fallback: number): nu
 	return fallback;
 }
 
+/** The most terms that the Gemini Live API takes in `inputAudioTranscription.customVocabulary`. */
+export const GEMINI_MAX_CUSTOM_VOCABULARY = 1000;
+export const GEMINI_ROTATE_AFTER_DEFAULT_MS = 480_000;
+/** The shortest rotation period. A shorter one replaces the connection all the time. */
+export const GEMINI_ROTATE_AFTER_MIN_MS = 60_000;
+/**
+ * The longest rotation period. The hard deadline is 60 s later (560 s), before the API closes the
+ * connection at about 590 s, with time left for the setup of the replacement.
+ */
+export const GEMINI_ROTATE_AFTER_MAX_MS = 500_000;
+
+/** GEMINI_ROTATE_AFTER_MS: 0 (no timed rotation), or a whole number of ms that is moved into the allowed range. */
+function parseGeminiRotateAfterMs(raw: string | undefined): number {
+	if (raw === undefined || raw.trim() === '') return GEMINI_ROTATE_AFTER_DEFAULT_MS;
+	if (!/^\s*\d+\s*$/.test(raw)) {
+		warnConfig(`GEMINI_ROTATE_AFTER_MS is not a whole number of milliseconds; using ${GEMINI_ROTATE_AFTER_DEFAULT_MS}`);
+		return GEMINI_ROTATE_AFTER_DEFAULT_MS;
+	}
+	const value = Number(raw);
+	if (value === 0) return 0;
+	if (value < GEMINI_ROTATE_AFTER_MIN_MS) {
+		warnConfig(`GEMINI_ROTATE_AFTER_MS=${value} is below ${GEMINI_ROTATE_AFTER_MIN_MS}; using ${GEMINI_ROTATE_AFTER_MIN_MS}`);
+		return GEMINI_ROTATE_AFTER_MIN_MS;
+	}
+	if (value > GEMINI_ROTATE_AFTER_MAX_MS) {
+		warnConfig(`GEMINI_ROTATE_AFTER_MS=${value} is above ${GEMINI_ROTATE_AFTER_MAX_MS}; using ${GEMINI_ROTATE_AFTER_MAX_MS}`);
+		return GEMINI_ROTATE_AFTER_MAX_MS;
+	}
+	return value;
+}
+
+/** GEMINI_CUSTOM_VOCABULARY: comma-separated, so a term cannot contain a comma. Keeps the first 1000 terms. */
+function parseGeminiVocabulary(raw: string | undefined): string[] {
+	const terms = (raw || '')
+		.split(',')
+		.map((s) => s.trim())
+		.filter(Boolean);
+	if (terms.length > GEMINI_MAX_CUSTOM_VOCABULARY) {
+		warnConfig(
+			`GEMINI_CUSTOM_VOCABULARY has ${terms.length} terms; the API takes ${GEMINI_MAX_CUSTOM_VOCABULARY}, so only the first ${GEMINI_MAX_CUSTOM_VOCABULARY} are sent`,
+		);
+		return terms.slice(0, GEMINI_MAX_CUSTOM_VOCABULARY);
+	}
+	return terms;
+}
+
+if (process.env.GEMINI_TRANSCRIPTION_PROMPT) {
+	warnConfig('GEMINI_TRANSCRIPTION_PROMPT is set, but the Gemini transcription model takes no prompt; the value is ignored');
+}
+
 function parseIntOrDefault(value: string | undefined, defaultValue: number): number {
 	if (!value) return defaultValue;
 	const parsed = parseInt(value, 10);
@@ -240,8 +290,20 @@ export const config = {
 	// Gemini configuration
 	gemini: {
 		apiKey: process.env.GEMINI_API_KEY || '',
-		model: process.env.GEMINI_MODEL || 'gemini-2.0-flash-exp',
-		transcriptionPrompt: process.env.GEMINI_TRANSCRIPTION_PROMPT || undefined,
+		// The dedicated speech-to-text model of the Live API (see GeminiBackend.ts).
+		model: process.env.GEMINI_MODEL || 'gemini-transcribe-live-1',
+		// BCP-47 language hints, comma-separated (e.g. "en-US,bg-BG"). Empty = automatic detection,
+		// with code-switching. A per-connection `lang` replaces this list.
+		languageCodes: (process.env.GEMINI_LANGUAGE_CODES || '')
+			.split(',')
+			.map((s) => s.trim())
+			.filter(Boolean),
+		// Terms to bias the recognition to (at most the first 1000).
+		customVocabulary: parseGeminiVocabulary(process.env.GEMINI_CUSTOM_VOCABULARY),
+		// One Live API connection lasts at most 10 minutes. Replace it after this many ms, at the next
+		// pause in speech (or 60 s later in any case). 0 disables the timed rotation; a goAway from the
+		// server still replaces the connection. Other values are moved into 60000..500000.
+		rotateAfterMs: parseGeminiRotateAfterMs(process.env.GEMINI_ROTATE_AFTER_MS),
 	},
 
 	// xAI configuration

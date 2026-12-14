@@ -72,7 +72,7 @@ export function getBackendConfig(provider?: Provider): BackendConfig {
 		case 'gemini':
 			return {
 				language: undefined, // Will be set per-connection based on options
-				prompt: config.gemini.transcriptionPrompt,
+				prompt: undefined,
 				model: config.gemini.model,
 			};
 		case 'deepgram':

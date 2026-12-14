@@ -69,38 +69,75 @@ PROVIDERS_PRIORITY=openai,deepgram,gemini
 - `gpt-4o-transcribe` - Higher quality
 
 ### Google Gemini
-Uses Google's Gemini WebSocket-based BidiGenerateContent API for transcription.
-
-**Features:**
-- WebSocket-based streaming (similar to OpenAI)
-- Multimodal understanding
-- Good multilingual support
-- Streams PCM audio directly without batching
+Uses Google's dedicated speech-to-text model `gemini-transcribe-live-1` over the Gemini Live API
+(BidiGenerateContent WebSocket). The model only transcribes. It takes no prompt.
 
 **Configuration:**
 ```bash
-GEMINI_API_KEY=your-key-here
-GEMINI_MODEL=gemini-2.0-flash-exp
-GEMINI_TRANSCRIPTION_PROMPT="Your custom prompt here"
+GEMINI_API_KEY=your-key-here               # an AI Studio (Gemini API) key
+GEMINI_MODEL=gemini-transcribe-live-1      # default
+GEMINI_LANGUAGE_CODES=en-US,bg-BG          # optional BCP-47 hints; empty = automatic detection
+GEMINI_CUSTOM_VOCABULARY=Jitsi,jicofo      # optional terms to bias the recognition to
+GEMINI_ROTATE_AFTER_MS=480000              # replace the connection after 8 minutes (60000..500000, or 0; see below)
 
-# Make Gemini the default provider
 PROVIDERS_PRIORITY=gemini,openai,deepgram
 ```
 
-**Models:**
-- `gemini-2.0-flash-exp` - Fast, experimental (recommended for transcription)
-- `gemini-1.5-pro` - More stable
-- `gemini-1.5-flash` - Faster alternative
+A per-connection `lang` replaces `GEMINI_LANGUAGE_CODES`. Without hints the model detects the
+language and follows code-switching. Google lists 85+ languages; most of them, Bulgarian included,
+are marked "Experimental".
 
-**Note:** Native audio models (`gemini-2.5-flash-native-audio-*`) are designed for audio output (TTS/voice conversations) and will fail with transcription since we request TEXT output. Use `gemini-2.0-flash-exp` for transcription.
+**Protocol (measured against the API on 2026-12-10):**
+- Setup: `setup.model`, `setup.generationConfig.responseModalities: ["TEXT"]` and
+  `setup.inputAudioTranscription` (`languageCodes`, `customVocabulary`). Audio waits for `setupComplete`.
+- Audio: `realtimeInput.audio` with `mimeType: "audio/pcm;rate=16000"` (16 kHz mono PCM).
+- Interim: `serverContent.interimInputTranscription.text`, the text of the current utterance so far.
+- Final: `serverContent.inputTranscription.text` and `.languageCode` (for example `en`, `bg`). No timestamps.
+- Server VAD: `voiceActivity.type` is `ACTIVITY_START` or `ACTIVITY_END`.
+- `realtimeInput.audioStreamEnd` finalizes the pending utterance within about 0.3 s and the session
+  stays open. Speech that continues right after it can be lost until the VAD starts again, so the
+  backend sends it only from `forceCommit()` (idle audio) and on a replaced connection.
 
-**Technical Details:**
-- Uses WebSocket API: `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`
-- API version: v1beta (more stable than v1alpha, BidiGenerateContent not available in stable v1)
-- Streams raw PCM audio directly (no WAV conversion needed)
-- Audio sent at 24kHz (Gemini's native rate is 16kHz, but it handles 24kHz)
-- Returns complete transcriptions only (no interim results like OpenAI)
-- Setup message sent once at connection time (prompts cannot be updated mid-stream)
+**Connection limit:** the API closes a connection after 10 minutes. The backend replaces it before
+that, make before break:
+
+1. After `GEMINI_ROTATE_AFTER_MS`, the backend starts the replacement at once if nobody speaks.
+   Otherwise it waits for the next `ACTIVITY_END`. 60 s after `GEMINI_ROTATE_AFTER_MS`, or at a
+   `goAway`, it starts the replacement in any case. `GEMINI_ROTATE_AFTER_MS=0` disables only the timed
+   replacement. Other values are moved into 60000..500000 with a warning: a shorter period replaces
+   the connection all the time, and with a longer one the 60 s deadline comes too close to the
+   10-minute close.
+2. It opens a new connection and moves the audio to it after its `setupComplete`.
+3. It sends `audioStreamEnd` on the old connection. The old connection can still deliver the finals
+   of the utterances that started on it, and its interims are not forwarded. The backend counts
+   these utterances (at most two: speech can start again while the new connection does its setup).
+   It closes the old connection after the last of their finals, or after 5 s.
+4. If the new connection fails, or does not confirm its setup within 10 s, the old connection stays
+   in use. The backend tries again after 5 s, at the next pause in speech until the 60 s deadline.
+   A pause during the 5 s does not start an attempt.
+5. If the old connection closes before the new one is ready, the backend reports `onClosed`, and the
+   new connection is closed too.
+
+**Utterances with no final:** when an utterance has interims and gets no final, the backend sends its
+last interim as the final, with the same `message_id`. This occurs when the final is empty, when the
+server closes the connection, and when a replaced connection reaches its 5 s limit.
+
+Metrics: `gemini_connection_rotated` counts the replacements. `gemini_api_error` counts the failures,
+by `errorType`:
+- `connection_failed`: the WebSocket could not be created.
+- `websocket_error`: an error event on a connection.
+- `setup_timeout`, `setup_closed`: a new connection did not confirm its setup.
+- `api_error`: an error frame from the API.
+- `closed`: the server closed the connection in use.
+- `rotation_failed`: a replacement failed. The cause is counted too, so one failed replacement
+  counts two times (for example `websocket_error` and `rotation_failed`).
+- `final_missing`: an utterance got its last interim as the final (see above).
+- `handler_exception`: a transcription callback threw an exception.
+
+A failed connection gives no HTTP status (the global `WebSocket` does not show the upgrade
+response), so the log cannot tell a bad key from a network failure. The close code is logged.
+
+**Message ids:** the interims and the final of one utterance have the same `message_id`.
 
 ### Deepgram
 Uses Deepgram's WebSocket streaming API for real-time transcription.
@@ -349,8 +386,8 @@ If your backend stores the result as a side effect for use in `connect()` (like 
 stores `negotiatedFormat` to build the WebSocket URL), that side effect will be re-applied when
 `getDesiredAudioFormat` is called on the new backend instance, so the behaviour is correct.
 
-**PCM mode (default):** Return `{ encoding: 'l16', sampleRate: 24000 }` to receive decoded
-24 kHz, 16-bit, mono PCM. Used by OpenAI and Gemini.
+**PCM mode (default):** Return `{ encoding: 'l16', sampleRate: <rate> }` to receive decoded
+16-bit mono PCM at that rate. OpenAI uses 24 kHz; Gemini, Mistral and xAI (`l16`) use 16 kHz.
 
 **Raw pass-through mode:** Return the input encoding unchanged (mirror `inputFormat.encoding`)
 to skip decoding entirely. Useful when the provider natively supports the client's format.
@@ -359,7 +396,7 @@ Deepgram uses this for `opus` and `ogg` input, avoiding unnecessary decode/re-en
 Example implementations:
 
 ```typescript
-// Always want PCM (OpenAI, Gemini)
+// Always want PCM (OpenAI)
 getDesiredAudioFormat(_inputFormat: AudioFormat): AudioFormat {
   return { encoding: 'l16', sampleRate: 24000 };
 }
@@ -591,7 +628,7 @@ Add your backend to `.env.example` with configuration options and usage notes.
 |---------|----------------|-------|
 | OpenAI  | 200-500ms | WebSocket streaming, very low latency |
 | Deepgram | ~300ms | WebSocket streaming, very low latency |
-| Gemini  | 3-4s | WebSocket streaming, slower responses |
+| Gemini  | ~0.3-0.8s after end of speech | `gemini-transcribe-live-1`, interims during speech |
 
 ### Quality
 
@@ -608,14 +645,14 @@ Run experiments using the `transcription-experiments` repo to compare quality fo
 Costs vary significantly. Check current pricing:
 - **OpenAI:** Based on audio duration (~$0.006/minute for Realtime API)
 - **Deepgram:** Based on audio duration (~$0.0043/minute for Nova-2)
-- **Gemini:** Based on API calls and input tokens
+- **Gemini:** see Google's pricing for `gemini-transcribe-live-1`
 
 ### Language Support
 
 All backends support multiple languages with auto-detection:
 - **OpenAI:** 50+ languages
 - **Deepgram:** 35+ languages
-- **Gemini:** 100+ languages (via Gemini's multimodal capabilities)
+- **Gemini:** 85+ languages, with code-switching (most marked "Experimental" by Google)
 
 ## Testing
 
@@ -689,7 +726,7 @@ Check logs for specific error messages. Common issues:
 ### High Latency
 
 - **OpenAI:** Check network latency to OpenAI servers
-- **Gemini:** Adjust `AUDIO_CHUNK_DURATION_MS` in `GeminiBackend.ts`
+- **Gemini:** The final comes about 0.3-0.8 s after the end of speech. Look at the network latency to `generativelanguage.googleapis.com`
 
 ### Poor Quality
 
