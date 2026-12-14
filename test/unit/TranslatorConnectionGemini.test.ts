@@ -326,10 +326,16 @@ describe('TranslatorConnection on Gemini', () => {
 		expect(runtime.logger.error).not.toHaveBeenCalled();
 	});
 
-	it('fails the direction on audio in a format the encoder cannot take', async () => {
-		const { ws, closed, errors, frames, runtime } = await ready();
-		ws.fireMessage({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=16000', data: 'AAAA' } }] } } });
+	it('fails the direction on audio in a format the encoder cannot take, and drops the rest of the message', async () => {
+		const { ws, closed, errors, frames, transcripts, runtime } = await ready();
+		ws.fireMessage({
+			serverContent: {
+				modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=16000', data: 'AAAA' } }] },
+				outputTranscription: { text: ' hola' },
+			},
+		});
 		expect(frames).toEqual([]);
+		expect(transcripts).toEqual([]);
 		expect(String(errors[0])).toMatch(/unsupported_audio_format/);
 		expect(closed).toEqual(['error']);
 		expect(runtime.writeMetric).toHaveBeenCalledWith(expect.objectContaining({ name: 'gemini_api_error', errorType: 'audio_format' }));
