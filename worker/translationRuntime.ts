@@ -26,7 +26,7 @@ import { OpusEncoderWasm } from '../src/OpusEncoder/OpusEncoderWasm';
 import { GIT_HASH } from '../src/buildInfo';
 import { registerWorkerOpusWasm } from './opusWasmSource';
 import { WorkerOutboundWebSocket } from './outboundWebSocket';
-import { parseIntOr, parseIntOrUndefined, parsePaceLeadMs } from '../src/translate/env';
+import { parseIntOr, parseIntOrUndefined, parseTranslationPaceLeadMs } from '../src/translate/env';
 import { parseVoiceList } from '../src/translate/voices';
 import type { AppliedConfigOverrides } from './configOverride';
 import type { TranslateProvider } from './providerOverride';
@@ -73,7 +73,7 @@ export function createWorkerTranslationRuntime(
 			console.warn(m);
 		}
 	});
-	const paceLeadMs = parsePaceLeadMs(env.TRANSLATION_PACE_LEAD_MS, (message) => {
+	const paceLeadMs = parseTranslationPaceLeadMs(env.TRANSLATION_PACE_LEAD_MS, (message) => {
 		if (warnedPaceLead) return;
 		warnedPaceLead = true;
 		console.warn(message);

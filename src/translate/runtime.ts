@@ -118,7 +118,7 @@ export interface TranslationRuntimeConfig {
 	 * Silence timeout (ms) used to detect the end of a translated-audio "talk". The
 	 * /v1/realtime/translations endpoint emits a boundary-less stream of output-audio deltas with no
 	 * per-utterance done event, so a talk is considered ended when the output goes silent. Measured from the
-	 * projected MEDIA playout end (OpenAI streams faster than real time, so the consumer keeps playing a burst
+	 * projected MEDIA playout end (a provider may deliver ahead of real time, so the consumer keeps playing
 	 * after the last frame arrives): the talk ends this long after the buffered audio would finish playing, and
 	 * the next delta starts a new talk. Default 350. Must exceed the RtpTimestamper gap threshold (100ms) so a
 	 * new talk begins after a real silence gap. Resolved by each runtime from its environment.
@@ -129,16 +129,20 @@ export interface TranslationRuntimeConfig {
 	 */
 	talkSilenceTimeoutMs?: number;
 	/**
-	 * How far ahead of real time (ms) translated audio may be released to the bridge. The providers deliver
-	 * output faster than real time — xAI hands over each translated phrase, often several seconds of audio,
+	 * How far ahead of real time (ms) translated audio may be released to the bridge. xAI delivers output
+	 * far faster than real time — it hands over each translated phrase, often several seconds of audio,
 	 * in one burst of a few hundred milliseconds — and a burst longer than a WebRTC client's jitter buffer
 	 * (NetEQ: 200 packets, 4 s, by default) makes the client flush and lose part of the phrase while the
 	 * transcript arrives complete. `TranslatorConnection` therefore queues the encoded voice frames in a
-	 * `MediaPacer` and releases one per 20 ms, at most this far ahead of the playout clock. Default 200.
+	 * `MediaPacer` and releases one per 20 ms, at most this far ahead of the playout clock. Unset: the
+	 * connection goes by the stream. Audio up to `PACE_PASS_THROUGH_MS` ahead of real time is forwarded as
+	 * it arrives (OpenAI's chunks, which a short lead smooths into audible breaks), and a stream that runs
+	 * further ahead is paced at `DEFAULT_PACE_LEAD_MS` until it has stayed within `PACE_PASS_THROUGH_MS`
+	 * of real time for `PACE_HOLD_MS`.
 	 * `0` disables pacing (frames are forwarded as they arrive, the pre-pacer behaviour); a value from 1 to 19
-	 * frame (20 ms) is raised to one, since no frame could fit a smaller lead. The talk boundaries are
+	 * is raised to one frame (20 ms), since no frame could fit a smaller lead. The talk boundaries are
 	 * unaffected either way, since they were already measured against the projected playout.
-	 * Resolved by each runtime from its environment (`TRANSLATION_PACE_LEAD_MS`, `parsePaceLeadMs`).
+	 * Resolved by each runtime from its environment (`TRANSLATION_PACE_LEAD_MS`, `parseTranslationPaceLeadMs`).
 	 */
 	paceLeadMs?: number;
 }
