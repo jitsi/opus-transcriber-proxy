@@ -22,7 +22,7 @@
  *
  * Usage:
  *   node scripts/integration-test.mjs --runtime=container|worker --opus-backend=wasm|native \
- *     --endpoint=transcribe|translate --provider=openai|deepgram|xai|dummy [--translate-lang=es]
+ *     --endpoint=transcribe|translate --provider=openai|deepgram|xai|gemini|dummy [--translate-lang=es]
  *     (--endpoint=translate takes --provider=openai or xai, the speech-to-speech providers)
  *
  * Requires the relevant provider API key in the environment (e.g. OPENAI_API_KEY). If it's
@@ -60,6 +60,7 @@ const PROVIDER_KEY_ENV = {
 	openai: 'OPENAI_API_KEY',
 	deepgram: 'DEEPGRAM_API_KEY',
 	xai: 'XAI_API_KEY',
+	gemini: 'GEMINI_API_KEY',
 	dummy: null,
 };
 

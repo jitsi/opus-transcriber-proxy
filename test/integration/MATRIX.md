@@ -12,7 +12,7 @@ Orchestrated per-cell by [`scripts/integration-test.mjs`](../../scripts/integrat
 | `runtime` | `container`, `worker` | `container` = plain `docker run` of the image, all endpoints. `worker` = `wrangler dev`, **`/translate` only** — see below. |
 | `opus-backend` | `wasm`, `native` | Selects `OPUS_BACKEND`. **Container only**: the one `worker` cell is `/translate`, which always runs the Worker-isolate WASM codec path (no `OPUS_BACKEND` involved at all). |
 | `endpoint` | `transcribe`, `translate` | `/transcribe` (multi-provider) vs `/translate` (speech-to-speech: OpenAI or xAI). |
-| `provider` | `dummy`, `openai`, `deepgram`, `xai` | On `transcribe` the transcription provider; on `translate` the speech-to-speech provider, `openai` or `xai` (`TRANSLATION_BACKENDS.md`), passed as `?provider=` either way. Gemini is deliberately excluded from this harness (not from the product) to keep the per-PR matrix smaller. |
+| `provider` | `dummy`, `openai`, `deepgram`, `xai`, `gemini` | On `transcribe` the transcription provider; on `translate` the speech-to-speech provider, `openai` or `xai` (`TRANSLATION_BACKENDS.md`), passed as `?provider=` either way. `gemini` runs on `transcribe` only. |
 
 ## `runtime: worker` is `/translate`-only by design
 
@@ -31,7 +31,11 @@ assert only the `--ci` baseline (clean connect, no WebSocket error, clean close)
 catches real regressions: decoder crashes, backend wiring breaks, format-negotiation errors. It
 needs no API key, so it's the only provider that runs unconditionally.
 
-The three real providers assert `--assert-min-finals=1` on `/transcribe`. `/translate` (both providers)
+Gemini sends a `/transcribe` final only at a pause in speech or on `forceCommit`. After the replay
+ends, the idle timer (`FORCE_COMMIT_TIMEOUT`, see `src/config.ts`) calls `forceCommit`, and the final
+arrives in the drain of `scripts/replay-dump.cjs`.
+
+The four real providers assert `--assert-min-finals=1` on `/transcribe`. `/translate` (both providers)
 asserts `--assert-min-media=1` (translated Opus audio came back) — transcript output from
 `/translate` is deliberately **not** gated on. Two reasons: `TRANSLATE_TRANSCRIPTS` can legitimately
 be off, and the transcript final is timing-flaky under this harness — the replay runs at full speed
@@ -40,7 +44,7 @@ the connection can close before any transcript delta arrives (0 finals). Do not 
 `--assert-min-finals` to the `translate` cells; transcript-final correctness is verified out-of-band
 by a real-time live run instead.
 
-## Full cell list (14)
+## Full cell list (16)
 
 | # | runtime | opus-backend | endpoint | provider | requires |
 |---|---|---|---|---|---|
@@ -48,20 +52,21 @@ by a real-time live run instead.
 | 2 | container | wasm | transcribe | openai | `OPENAI_API_KEY` |
 | 3 | container | wasm | transcribe | deepgram | `DEEPGRAM_API_KEY` |
 | 4 | container | wasm | transcribe | xai | `XAI_API_KEY` |
-| 5 | container | native | transcribe | dummy | — |
-| 6 | container | native | transcribe | openai | `OPENAI_API_KEY` |
-| 7 | container | native | transcribe | deepgram | `DEEPGRAM_API_KEY` |
-| 8 | container | native | transcribe | xai | `XAI_API_KEY` |
-| 9 | container | wasm | translate | openai | `OPENAI_API_KEY` |
-| 10 | container | native | translate | openai | `OPENAI_API_KEY` |
-| 11 | container | wasm | translate | xai | `XAI_API_KEY` (entitled team) |
-| 12 | container | native | translate | xai | `XAI_API_KEY` (entitled team) |
-| 13 | worker | wasm | translate | openai | `OPENAI_API_KEY` |
-| 14 | worker | wasm | translate | xai | `XAI_API_KEY` (entitled team) |
+| 5 | container | wasm | transcribe | gemini | `GEMINI_API_KEY` |
+| 6 | container | native | transcribe | dummy | — |
+| 7 | container | native | transcribe | openai | `OPENAI_API_KEY` |
+| 8 | container | native | transcribe | deepgram | `DEEPGRAM_API_KEY` |
+| 9 | container | native | transcribe | xai | `XAI_API_KEY` |
+| 10 | container | native | transcribe | gemini | `GEMINI_API_KEY` |
+| 11 | container | wasm | translate | openai | `OPENAI_API_KEY` |
+| 12 | container | native | translate | openai | `OPENAI_API_KEY` |
+| 13 | container | wasm | translate | xai | `XAI_API_KEY` (entitled team) |
+| 14 | container | native | translate | xai | `XAI_API_KEY` (entitled team) |
+| 15 | worker | wasm | translate | openai | `OPENAI_API_KEY` |
+| 16 | worker | wasm | translate | xai | `XAI_API_KEY` (entitled team) |
 
 (`worker` × `transcribe` is excluded entirely — see above. `translate` × `deepgram` is excluded —
-Deepgram has no speech-to-speech translation. Gemini is excluded from this harness entirely, see the
-dimensions table above.)
+Deepgram has no speech-to-speech translation. `translate` × `gemini` is not in this harness.)
 
 The xAI translate cells need more than a key: xAI's realtime translation is a per-team entitlement,
 and a key from a team without it is accepted for STT but answered `403 "Realtime translation is not
@@ -70,7 +75,7 @@ enabled for this team"` on `/v1/realtime/translations`. Such a key does **not** 
 403 in the container/Worker log.
 
 If a cell's required API key isn't set in the environment, `scripts/integration-test.mjs`
-soft-skips it (logs `SKIP: ... not set`, exits 0) rather than failing — this lets the same 14-cell
+soft-skips it (logs `SKIP: ... not set`, exits 0) rather than failing — this lets the same 16-cell
 list run with a partial key set locally and a full set in CI.
 
 ## Running a cell locally
@@ -91,7 +96,6 @@ here (no prebuilt image needed — `/translate` runs entirely in the Worker isol
 
 See [`.github/workflows/integration-test.yml`](../../.github/workflows/integration-test.yml): a
 `build-artifacts` job builds the WASM dist files and the Docker image once and shares them via
-upload/download-artifact, then a matrix job runs all 14 cells (soft-skipping any without a secret).
+upload/download-artifact, then a matrix job runs all 16 cells (soft-skipping any without a secret).
 Runs on every PR into `main` and on `workflow_dispatch` — accepted cost/flake tradeoff for catching
-integration regressions before merge; the matrix was trimmed (Gemini dropped) partly to keep that
-tradeoff reasonable.
+integration regressions before merge.
