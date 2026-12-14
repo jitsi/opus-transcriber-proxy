@@ -163,6 +163,7 @@ describe('RtpTimestamper', () => {
 			prev = timestamp;
 		}
 	});
+
 	describe('a frame that continues the previous one\'s speech', () => {
 		it('gets no gap for arriving late, and re-anchors playout to its arrival', () => {
 			const { t, set } = withClock();

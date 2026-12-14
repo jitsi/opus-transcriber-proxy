@@ -237,7 +237,9 @@ export class AgentProxy extends Emitter {
 	 * that streams speech in chunks at about real time would otherwise be heard with a hole wherever a
 	 * chunk came over 100 ms late. An agent that stops sending for a short pause, where the contract asks
 	 * for digital silence, has that pause taken as lateness too; the pause is still heard, as concealment
-	 * and not as marked silence.
+	 * and not as marked silence. The flag is read when a frame is queued, while the talk ends when frames are
+	 * released: a queued frame cannot outlive its talk, because every release re-arms the talk timer, and
+	 * that, not the timestamper, is what keeps the rule to an open talk.
 	 */
 	private dropSinceVoice = true;
 	/** A frame was dropped at its release (no tag yet): the next one released does not continue the last sent. */

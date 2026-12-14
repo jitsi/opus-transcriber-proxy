@@ -408,6 +408,7 @@ describe('TranslatorConnection pacing', () => {
 		await vi.advanceTimersByTimeAsync(1000);
 		expect(media).toHaveLength(50);
 	});
+
 	describe('with no lead configured, by what the stream does', () => {
 		it('forwards audio that comes at about real time as it arrives, chunk after chunk', async () => {
 			const { ws, media } = await connect('unset');
@@ -543,6 +544,7 @@ describe('TranslatorConnection pacing', () => {
 		ws.fireMessage(audioDelta());
 		expect(media[2][1] - media[1][1]).toBeGreaterThan(960 + 100 * 48);
 	});
+
 	it('keeps a late chunk contiguous through the pacer with no lead configured, and gaps a pause', async () => {
 		const { ws, media } = await connect('unset');
 		const chunk = () => {

@@ -38,6 +38,7 @@ describe('createNodeTranslationRuntime', () => {
 		const { createNodeTranslationRuntime } = await import('../../src/translate/nodeRuntime');
 		expect(createNodeTranslationRuntime().config.xaiVoices).toBeUndefined();
 	});
+
 	it('leaves paceLeadMs unset when TRANSLATION_PACE_LEAD_MS is unset or refused, so the connection goes by the stream', async () => {
 		const { createNodeTranslationRuntime } = await import('../../src/translate/nodeRuntime');
 		expect(createNodeTranslationRuntime().config.paceLeadMs).toBeUndefined();
