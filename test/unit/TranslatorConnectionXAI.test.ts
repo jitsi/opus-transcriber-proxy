@@ -52,7 +52,8 @@ function makeFakeWebSocket(url: string, options?: OutboundWebSocketOptions): Fak
 		readyState: 1,
 		fireOpen: () => listeners.open?.(),
 		fireMessage: (data) => listeners.message?.({ data }),
-		fireClose: (code = 1000) => listeners.close?.({ code, reason: '', wasClean: true }),
+		// An explicit undefined is a close with no code.
+		fireClose: (...args: [code?: number]) => listeners.close?.({ code: args.length > 0 ? args[0] : 1000, reason: '', wasClean: true }),
 		sentTypes: () => send.mock.calls.map((c) => JSON.parse(c[0] as string).type),
 	};
 }
@@ -260,6 +261,31 @@ describe('TranslatorConnection on xAI', () => {
 		expect(closed).toEqual(['idle']);
 	});
 
+	it.each([
+		[1000, false],
+		[1001, false],
+		[1005, false],
+		[undefined, false],
+		[1006, true],
+		[4000, true],
+	])('after a close with code %s, warns and counts it: %s', async (code, warns) => {
+		const { ws, closed, runtime } = await open();
+		const writeMetric = vi.spyOn(runtime, 'writeMetric');
+		ws.fireOpen();
+		ws.fireMessage(sessionCreated());
+		ws.fireMessage(sessionUpdated());
+		await vi.advanceTimersByTimeAsync(60_000);
+		ws.fireClose(code);
+		expect(closed).toEqual(['remote']);
+		if (warns) {
+			expect(runtime.logger.warn).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`xAI closed the session .* with code ${code}`)));
+			expect(writeMetric).toHaveBeenCalledWith(expect.objectContaining({ name: 'xai_api_error', errorType: `close_${code}` }));
+		} else {
+			expect(runtime.logger.warn).not.toHaveBeenCalled();
+			expect(writeMetric).not.toHaveBeenCalled();
+		}
+	});
+
 	it('reports a provider close within 30 s of creation as "rejected", a later one as "remote"', async () => {
 		// Mid-handshake: no audio could have been sent.
 		const a = await open();
@@ -364,8 +390,10 @@ describe('TranslatorConnection on xAI', () => {
 		conn.handleMediaEvent(mediaEvent('55555555-a0', 2)); // media resets the idle clock
 		await vi.advanceTimersByTimeAsync(100_000);
 		expect(closed).toEqual([]);
-		// The idle check runs every quarter period, so the close lands within 30 s of the 120 s mark.
-		await vi.advanceTimersByTimeAsync(60_000);
+		// The idle check runs at least every 5 s, so the close lands within 5 s of the 120 s mark.
+		await vi.advanceTimersByTimeAsync(19_000);
+		expect(closed).toEqual([]);
+		await vi.advanceTimersByTimeAsync(6_000);
 		expect(closed).toEqual(['idle']);
 		expect(ws.close).toHaveBeenCalled();
 	});

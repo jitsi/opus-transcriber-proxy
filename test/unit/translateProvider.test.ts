@@ -192,6 +192,7 @@ describe('provider message parsing', () => {
 		expect(openai.parseMessage(null)).toEqual([{ kind: 'other', label: 'non-object/typeless message' }]);
 		expect(openai.parseMessage({ no: 'type' })).toEqual([{ kind: 'other', label: 'non-object/typeless message' }]);
 		expect(openai.closeFailure(1007, 'x')).toBeUndefined();
+		expect(openai.inactivityClose(1008, 'client inactivity')).toBe(false);
 	});
 
 	it('gemini: setupComplete, audio parts, transcript fragments, goAway and the unused messages', () => {
@@ -271,6 +272,9 @@ describe('provider message parsing', () => {
 		expect(p.closeFailure(1001, '')).toBeUndefined();
 		expect(p.closeFailure(1011, 'internal')).toMatch(/close 1011\): internal/);
 		expect(p.closeFailure(1013, '')).toMatch(/close 1013\): no reason/);
+		expect(p.inactivityClose(1008, 'Session closed due to client inactivity.')).toBe(true);
+		expect(p.inactivityClose(1008, 'quota exceeded')).toBe(false);
+		expect(p.inactivityClose(1000, 'inactivity')).toBe(false);
 	});
 
 	it('openai: an error frame is an error event; a session.created after open is only a configure event', () => {

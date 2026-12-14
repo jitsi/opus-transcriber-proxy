@@ -23,8 +23,50 @@ import type { IWebSocket, OutboundWebSocketOptions } from '../src/translate/runt
 
 type Listener = (event: any) => void;
 
-// How long a refused upgrade waits for its response body before it reports the status alone.
+// How long a refused upgrade waits for its response body, and how much of it is read: the error names the
+// start of the body only.
 const UPGRADE_ERROR_BODY_TIMEOUT_MS = 1_000;
+const UPGRADE_ERROR_BODY_MAX_BYTES = 4_096;
+
+/**
+ * Reads the start of a refused upgrade's response body, for the error. A body that is not complete within
+ * UPGRADE_ERROR_BODY_TIMEOUT_MS is not waited for, and the body is always cancelled when the read ends, so
+ * a stalled body neither holds the connect nor stays open. `note` says why the text is short or missing.
+ */
+async function readUpgradeErrorBody(resp: Response): Promise<{ text: string; note?: string }> {
+	const reader = resp.body?.getReader();
+	if (!reader) return { text: '', note: 'no body' };
+	const chunks: Uint8Array[] = [];
+	let size = 0;
+	const decode = () => {
+		const all = new Uint8Array(size);
+		let offset = 0;
+		for (const chunk of chunks) {
+			all.set(chunk, offset);
+			offset += chunk.byteLength;
+		}
+		return new TextDecoder().decode(all);
+	};
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const timeout = new Promise<'timeout'>((resolve) => {
+		timer = setTimeout(() => resolve('timeout'), UPGRADE_ERROR_BODY_TIMEOUT_MS);
+	});
+	try {
+		while (size < UPGRADE_ERROR_BODY_MAX_BYTES) {
+			const result = await Promise.race([reader.read(), timeout]);
+			if (result === 'timeout') return { text: decode(), note: `body not complete within ${UPGRADE_ERROR_BODY_TIMEOUT_MS} ms` };
+			if (result.done) break;
+			chunks.push(result.value);
+			size += result.value.byteLength;
+		}
+		return size === 0 ? { text: '', note: 'empty body' } : { text: decode() };
+	} catch (error) {
+		return { text: decode(), note: `body unreadable: ${error instanceof Error ? error.name : 'error'}` };
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+		reader.cancel().catch(() => {});
+	}
+}
 
 export class WorkerOutboundWebSocket implements IWebSocket {
 	private ws?: WebSocket;
@@ -60,23 +102,11 @@ export class WorkerOutboundWebSocket implements IWebSocket {
 			const ws = resp.webSocket;
 			if (!ws) {
 				// The body names the cause (a bad key or model). It is cut to a bounded length but not redacted: the
-				// key goes in a request header, which the providers' error bodies do not echo. A body that does
-				// not arrive within UPGRADE_ERROR_BODY_TIMEOUT_MS is not waited for, so the failure is still reported.
-				let body = '';
-				let bodyTimer: ReturnType<typeof setTimeout> | undefined;
-				try {
-					body = await Promise.race([
-						resp.text(),
-						new Promise<string>((resolve) => {
-							bodyTimer = setTimeout(() => resolve(''), UPGRADE_ERROR_BODY_TIMEOUT_MS);
-						}),
-					]);
-				} catch {
-					// No readable body: the status alone is reported.
-				} finally {
-					if (bodyTimer !== undefined) clearTimeout(bodyTimer);
-				}
-				throw new Error(`outbound WebSocket upgrade failed (HTTP ${resp.status})${body ? `: ${boundErrorText(body)}` : ''}`);
+				// key goes in a request header, which the providers' error bodies do not echo.
+				const { text, note } = await readUpgradeErrorBody(resp);
+				throw new Error(
+					`outbound WebSocket upgrade failed (HTTP ${resp.status})${text ? `: ${boundErrorText(text)}` : ''}${note ? ` (${note})` : ''}`,
+				);
 			}
 			ws.accept();
 			this.ws = ws;

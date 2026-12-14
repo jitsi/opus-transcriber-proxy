@@ -182,7 +182,7 @@ describe('WorkerOutboundWebSocket', () => {
 	});
 
 	it('names the start of the body of a refused upgrade in the error', async () => {
-		globalThis.fetch = vi.fn(async () => ({ status: 403, webSocket: null, text: async () => `API key not valid.${' x'.repeat(500)}` })) as any;
+		globalThis.fetch = vi.fn(async () => ({ status: 403, webSocket: null, body: new Response(`API key not valid.${' x'.repeat(500)}`).body })) as any;
 
 		const ws = new WorkerOutboundWebSocket('wss://example.com/rt');
 		const errors: any[] = [];
@@ -193,20 +193,50 @@ describe('WorkerOutboundWebSocket', () => {
 		expect(errors[0].message.length).toBeLessThan(300);
 	});
 
-	it('reports a refused upgrade with the status alone when its body does not arrive', async () => {
+	it('reports a refused upgrade with what came of its body when the rest does not arrive, and cancels the body', async () => {
 		vi.useFakeTimers();
 		try {
-			globalThis.fetch = vi.fn(async () => ({ status: 503, webSocket: null, text: () => new Promise<string>(() => {}) })) as any;
+			const cancel = vi.fn();
+			// A body that sends its start and then stalls.
+			const body = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(new TextEncoder().encode('Service'));
+				},
+				cancel,
+			});
+			globalThis.fetch = vi.fn(async () => ({ status: 503, webSocket: null, body })) as any;
 
 			const ws = new WorkerOutboundWebSocket('wss://example.com/rt');
 			const errors: any[] = [];
 			ws.addEventListener('error', (e) => errors.push(e));
 
 			await vi.advanceTimersByTimeAsync(2_000);
-			expect(errors.map((e) => e.message)).toEqual(['outbound WebSocket upgrade failed (HTTP 503)']);
+			expect(errors.map((e) => e.message)).toEqual(['outbound WebSocket upgrade failed (HTTP 503): Service (body not complete within 1000 ms)']);
+			expect(cancel).toHaveBeenCalled();
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+
+	it('says why a refused upgrade names no body', async () => {
+		globalThis.fetch = vi.fn(async () => ({ status: 401, webSocket: null, body: null })) as any;
+		const ws = new WorkerOutboundWebSocket('wss://example.com/rt');
+		const errors: any[] = [];
+		ws.addEventListener('error', (e) => errors.push(e));
+		await settle();
+		expect(errors[0].message).toBe('outbound WebSocket upgrade failed (HTTP 401) (no body)');
+
+		const failing = new ReadableStream<Uint8Array>({
+			pull() {
+				throw new TypeError('network');
+			},
+		});
+		globalThis.fetch = vi.fn(async () => ({ status: 502, webSocket: null, body: failing })) as any;
+		const ws2 = new WorkerOutboundWebSocket('wss://example.com/rt');
+		const errors2: any[] = [];
+		ws2.addEventListener('error', (e) => errors2.push(e));
+		await settle();
+		expect(errors2[0].message).toBe('outbound WebSocket upgrade failed (HTTP 502) (body unreadable: TypeError)');
 	});
 
 	it('a synchronous fetch throw is still delivered to listeners attached after the constructor', async () => {

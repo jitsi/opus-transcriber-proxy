@@ -59,6 +59,7 @@ import {
 	buildGeminiAudioMessage,
 	buildGeminiSetup,
 	geminiCloseFailure,
+	geminiInactivityClose,
 	geminiTargetLanguage,
 	parseGeminiMessage,
 } from './geminiProvider';
@@ -101,8 +102,10 @@ export type TranslationProviderEvent =
 	| { kind: 'transcriptFinal'; text: string; segment?: string }
 	/** The server will end the session in `timeLeftMs` (Gemini's `goAway`); `timeLeftRaw` as sent, for the log. */
 	| { kind: 'goAway'; timeLeftMs?: number; timeLeftRaw?: string }
-	/** The provider reported a failure. `frame` is for `describeErrorFrame`, `message` its error text. */
-	/** A failure: the direction closes. `errorType` names it in the `<provider>_api_error` metric (default `api_error`). */
+	/**
+	 * The provider reported a failure, and the direction closes. `frame` is for `describeErrorFrame`, `message` its
+	 * error text; `errorType` names it in the `<provider>_api_error` metric (default `api_error`).
+	 */
 	| { kind: 'error'; frame: unknown; message: string; errorType?: string }
 	/** Anything else; logged at debug with `label`. */
 	| { kind: 'other'; label: string };
@@ -152,6 +155,11 @@ export interface TranslationProviderSpec {
 	 * `remote` or `rejected`). Gemini reports a refused setup only as a close frame.
 	 */
 	closeFailure(code: number | undefined, reason: string | undefined): string | undefined;
+	/**
+	 * Whether a close is the provider's documented inactivity close: a drop, not a failure, logged at info and
+	 * not counted as an unexpected close (Gemini's 1008 "client inactivity"; never for OpenAI and xAI).
+	 */
+	inactivityClose(code: number | undefined, reason: string | undefined): boolean;
 }
 
 function sessionAudioMessage(pcmBase64: string): Record<string, unknown> {
@@ -281,9 +289,16 @@ export function normalizeTargetLanguage(input: string, provider: TranslationProv
 			return normalizeXAITargetLanguage(input);
 		case 'gemini':
 			return normalizeGeminiTargetLanguage(input);
-		default:
+		case 'openai':
 			return normalizeOpenAITargetLanguage(input);
+		default:
+			return unknownProvider(provider);
 	}
+}
+
+/** Fails the type check when a provider id is added and a switch over the ids does not handle it. */
+function unknownProvider(id: never): never {
+	throw new Error(`unknown translation provider: ${String(id)}`);
 }
 
 /** The provider the deployment defaults to when a connection names none. */
@@ -316,8 +331,10 @@ export function isTranslationProviderAvailable(id: TranslationProviderId, config
 			return !!config.xaiApiKey;
 		case 'gemini':
 			return !!config.geminiApiKey;
-		default:
+		case 'openai':
 			return !!config.openaiApiKey;
+		default:
+			return unknownProvider(id);
 	}
 }
 
@@ -371,6 +388,7 @@ export function getTranslationProvider(id: TranslationProviderId, config: Transl
 			buildAudioMessage: buildGeminiAudioMessage,
 			parseMessage: parseGeminiMessage,
 			closeFailure: geminiCloseFailure,
+			inactivityClose: geminiInactivityClose,
 		};
 	}
 	if (id === 'xai') {
@@ -411,8 +429,10 @@ export function getTranslationProvider(id: TranslationProviderId, config: Transl
 			buildAudioMessage: sessionAudioMessage,
 			parseMessage: (message) => parseSessionMessage(message, serverTranscriptFinals),
 			closeFailure: () => undefined,
+			inactivityClose: () => false,
 		};
 	}
+	if (id !== 'openai') return unknownProvider(id);
 	const openaiServerTranscriptFinals = false;
 	return {
 		id: 'openai',
@@ -438,5 +458,6 @@ export function getTranslationProvider(id: TranslationProviderId, config: Transl
 		buildAudioMessage: sessionAudioMessage,
 		parseMessage: (message) => parseSessionMessage(message, openaiServerTranscriptFinals),
 		closeFailure: () => undefined,
+		inactivityClose: () => false,
 	};
 }

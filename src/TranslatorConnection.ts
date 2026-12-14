@@ -60,16 +60,21 @@ const FLUSH_AT_CLOSE_MAX_FRAMES = (3 * 1000) / FRAME_DURATION_MS;
 // failed: audio buffers behind the handshake, so a session that never becomes ready would otherwise
 // hold the direction open, silent.
 const HANDSHAKE_TIMEOUT_MS = 10_000;
+// The idle close is checked at least this often (see the idle timer in the constructor).
+const IDLE_CHECK_MAX_INTERVAL_MS = 5_000;
 // Provider close codes that are not worth a warning when no failure preceded them.
 const EXPECTED_CLOSE_CODES: ReadonlySet<number> = new Set([1000, 1001, 1005]);
 // After a `goAway` (Gemini, before its 60-minute session cap) the connection closes at the next pause:
-// no translated speech playing and no source speech for GO_AWAY_QUIET_MS, so the old session has spoken
-// the translation of everything it got. At the latest it closes GO_AWAY_MARGIN_MS before the time the
-// server named, so the close is the proxy's own and the proxy reopens the direction on the next frame.
-// With no time named, the server's documented ~50 s applies.
+// no translated speech playing and no source speech for GO_AWAY_QUIET_MS. Gemini's first translated audio
+// comes about 2 s after the speech, so the quiet period is well above that lag: when it has passed with no
+// translated speech playing, the translation of the last source speech has started and finished, or the
+// session had nothing to say for it. At the latest it closes GO_AWAY_MARGIN_MS before the time the server
+// named, so the close is the proxy's own and the proxy reopens the direction on the next frame; a speaker
+// who never pauses for that long can lose the translation of the speech before that close. With no time
+// named, the server's documented ~50 s applies.
 const GO_AWAY_MARGIN_MS = 5_000;
 const GO_AWAY_DEFAULT_TIME_LEFT_MS = 50_000;
-const GO_AWAY_QUIET_MS = 2_000;
+const GO_AWAY_QUIET_MS = 5_000;
 const GO_AWAY_CHECK_INTERVAL_MS = 250;
 // ~10 s of 20 ms Opus frames queued while the WASM decoder initialises.
 const MAX_PENDING_OPUS_FRAMES = 500;
@@ -131,9 +136,10 @@ export type TranslatorCloseReason = 'local' | 'remote' | 'rejected' | 'idle' | '
 
 /**
  * Audio (2 s at 24 kHz) after which the session counts as usable for the owner's reopen pacing
- * (`onSessionUsable`), once it has also sent translated audio back: past it a later failure starts from
- * the base wait again. Audio sent alone is not enough: Gemini accepts a setup it then fails (an unknown
- * model is closed 1008 at once, but a session can also take audio and answer nothing).
+ * (`onSessionUsable`), once it has also sent translated speech back (a voice frame, not DTX silence): past
+ * it a later failure starts from the base wait again. Audio sent alone is not enough: a session can take
+ * audio and answer nothing (Gemini accepts a setup with a target language it does not support, and closes
+ * the session with 1007 only afterwards).
  */
 const SESSION_USABLE_AUDIO_SAMPLES = 24000 * 2;
 
@@ -232,7 +238,7 @@ export class TranslatorConnection {
 	private goAwayTimer?: ReturnType<typeof setTimeout>;
 	private goAwayCheckTimer?: ReturnType<typeof setInterval>;
 	private lastSourceSpeechAt = 0;
-	// The provider has sent translated audio: one condition of onSessionUsable.
+	// The provider has sent translated speech (a voice frame): one condition of onSessionUsable.
 	private receivedTranslatedAudio = false;
 	// Idle close (see TranslationRuntimeConfig.idleCloseMs): the period, the periodic check, and when
 	// media last arrived (creation time until the first frame, so a direction that never gets audio
@@ -323,8 +329,8 @@ export class TranslatorConnection {
 	onError?: (tag: string, error: any) => void = undefined;
 	onClosed?: (tag: string, reason: TranslatorCloseReason) => void = undefined;
 	/**
-	 * Fired once, when the session has taken `SESSION_USABLE_AUDIO_SAMPLES` of audio and so is evidently
-	 * working. The owner clears the direction's reopen backoff on it, so an isolated failure hours later
+	 * Fired once, when the session has taken `SESSION_USABLE_AUDIO_SAMPLES` of audio and has sent translated
+	 * speech back, and so is evidently working. The owner clears the direction's reopen backoff on it, so an isolated failure hours later
 	 * starts from the base wait again instead of a doubled one.
 	 */
 	onSessionUsable?: (tag: string) => void = undefined;
@@ -450,8 +456,13 @@ export class TranslatorConnection {
 		this.metricBatcher = runtime.createMetricBatcher();
 
 		if (this.idleCloseMs > 0) {
-			// Check a few times per period rather than re-arming a timer on every 20 ms frame.
-			this.idleTimer = setInterval(() => this.checkIdle(), Math.max(1000, Math.floor(this.idleCloseMs / 4)));
+			// Check a few times per period rather than re-arming a timer on every 20 ms frame, and at least every
+			// IDLE_CHECK_MAX_INTERVAL_MS, so the close comes at most that long after idleCloseMs (Gemini's default
+			// must come before the server's 120 s).
+			this.idleTimer = setInterval(
+				() => this.checkIdle(),
+				Math.min(IDLE_CHECK_MAX_INTERVAL_MS, Math.max(1000, Math.floor(this.idleCloseMs / 4))),
+			);
 			unrefTimer(this.idleTimer);
 		}
 
@@ -631,10 +642,10 @@ export class TranslatorConnection {
 				}
 				// Gemini's inactivity close (1008): a provider drop like xAI's idle close, not a failure, but logged at
 				// info so it can be seen (the idle close default is meant to come first).
-				const inactivityClose = event.code === 1008 && /inactivity/i.test(event.reason ?? '');
+				const inactivityClose = provider.inactivityClose(event.code, event.reason);
 				if (!this.isClosed && inactivityClose) {
 					this.runtime.logger.info(
-						`[${this.connectionId}] ${provider.name} closed the session for tag ${this.localTag} for inactivity (close 1008): ${boundErrorText(event.reason)}`,
+						`[${this.connectionId}] ${provider.name} closed the session for tag ${this.localTag} for inactivity (close ${event.code}): ${boundErrorText(event.reason)}`,
 					);
 				}
 				// A close code other than normal (1000), going away (1001) or none (1005), or the inactivity close: not
@@ -1081,15 +1092,14 @@ export class TranslatorConnection {
 				// OpenAI and Gemini so is the transcript final (finalizePendingTranscript).
 				this.log(`[${this.options.targetLanguage}] Received event: ${event.label}`);
 				return;
+			default:
+				// A new event kind must be handled above: this fails the type check until it is.
+				event satisfies never;
 		}
 	}
 
 	/** Translated audio: base64-encoded PCM16 at 24 kHz, re-encoded to Opus and forwarded as RTP. */
 	private handleTranslatedAudio(delta: string): void {
-		if (!this.receivedTranslatedAudio) {
-			this.receivedTranslatedAudio = true;
-			this.reportUsableOnce();
-		}
 		// Latency: capture both TTFA and ongoing-lag on the first audio of this response window. For a
 		// simultaneous translator the headline metric is TTFA.
 		if (this.measureLatency && this.firstOutputAt === null) {
@@ -1123,6 +1133,11 @@ export class TranslatorConnection {
 					this.silenceSinceVoice = true;
 					continue;
 				}
+				// A voice frame: the session has answered (OpenAI and Gemini stream silence too, which does not count).
+				if (!this.receivedTranslatedAudio) {
+					this.receivedTranslatedAudio = true;
+					this.reportUsableOnce();
+				}
 				// Adjacent to the previous voice frame in the provider's audio: if it reaches the
 				// timestamper late, that is late delivery and not a pause (see sendAudioFrame).
 				const continuesSpeech = !this.silenceSinceVoice;
@@ -1145,8 +1160,8 @@ export class TranslatorConnection {
 
 	/**
 	 * The server will end the session soon (Gemini's `goAway`, before its 60-minute cap). Close at the next
-	 * pause (closeIfPaused): no translated speech playing and no source speech for GO_AWAY_QUIET_MS, so the
-	 * translation of the last source speech has come out. At the latest, close GO_AWAY_MARGIN_MS before the
+	 * pause (closeIfPaused): no translated speech playing and no source speech for GO_AWAY_QUIET_MS, which is
+	 * well above the lag of the translation (see the constant). At the latest, close GO_AWAY_MARGIN_MS before the
 	 * time the server named. The close is `remote`, so the owner reopens the direction at once on the next
 	 * frame; the frames that arrive while the new session connects are buffered, not lost.
 	 */

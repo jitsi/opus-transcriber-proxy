@@ -433,6 +433,14 @@ describe('TranslatorProxy (sources model)', () => {
 		expect(transcripts[0]).toMatchObject({ transcript: 'hola', targetLanguage: 'ES', tag: '523834112-a0' });
 	});
 
+	it('warns when two requests for one source map to the same provider language, and serves the last', () => {
+		const runtime: any = { ...mockRuntime, logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } };
+		new TranslatorProxy(mockWebSocket, {}, runtime);
+		mockWebSocket.emit('message', { data: sourcesMessage(['523834112-a0'], ['523834112-a0.es', '523834112-a0.ES']) });
+		expect(createdPairs()).toEqual([['523834112-a0', 'es']]);
+		expect(runtime.logger.warn).toHaveBeenCalledWith(expect.stringMatching(/"523834112-a0\.es" and "523834112-a0\.ES" .* same language \(es\).*only "523834112-a0\.ES"/));
+	});
+
 	it('dev path: start-translation + media lazily creates a connection tagged {src}.{lang}', () => {
 		const proxy = new TranslatorProxy(mockWebSocket, {}, mockRuntime);
 		mockWebSocket.emit('message', { data: JSON.stringify({ event: 'start-translation', translation: { language: 'en' } }) });

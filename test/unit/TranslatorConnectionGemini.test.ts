@@ -26,7 +26,7 @@ import type { TranslationRuntime, OutboundWebSocketOptions } from '../../src/tra
 const TALK_TIMEOUT_MS = 300;
 const TAG = '66666666-a0';
 // After a goAway the connection waits for this much quiet source audio (GO_AWAY_QUIET_MS) before it closes.
-const GO_AWAY_QUIET_MS = 2_000;
+const GO_AWAY_QUIET_MS = 5_000;
 const GO_AWAY_CHECK_MS = 250;
 
 // The PCM the fake decoder returns for each media frame: silence, or a loud tone when a test sets it.
@@ -38,6 +38,8 @@ const LOUD_FRAME = (() => {
 	return pcm;
 })();
 let decodedFrame = SILENT_FRAME;
+// Whether the fake encoder flags its frames as DTX (silence), which the connection drops.
+let encodedInDtx = false;
 
 interface FakeWs {
 	url: string;
@@ -115,7 +117,7 @@ function makeHarness(configOverrides: Record<string, unknown> = {}): { runtime: 
 		createOpusEncoder: () =>
 			({
 				ready: Promise.resolve(),
-				encodeFrame: () => [{ data: new Uint8Array([1, 2, 3]), inDtx: false, audioLevel: 23 }],
+				encodeFrame: () => [{ data: new Uint8Array([1, 2, 3]), inDtx: encodedInDtx, audioLevel: 23 }],
 				reset: () => {},
 				free: () => {},
 			}) as any,
@@ -137,6 +139,7 @@ describe('TranslatorConnection on Gemini', () => {
 	beforeEach(() => vi.useFakeTimers());
 	afterEach(() => {
 		decodedFrame = SILENT_FRAME;
+		encodedInDtx = false;
 		vi.useRealTimers();
 		vi.restoreAllMocks();
 	});
@@ -368,13 +371,82 @@ describe('TranslatorConnection on Gemini', () => {
 		expect(usable).toHaveBeenCalledTimes(1);
 	});
 
+	it('does not count translated silence (DTX) as translated audio for the usable report', async () => {
+		const { conn, ws } = await ready();
+		const usable = vi.fn();
+		conn.onSessionUsable = usable;
+		for (let chunk = 1; chunk <= 150; chunk++) conn.handleMediaEvent(mediaEvent(chunk));
+		await flushMicrotasks();
+		encodedInDtx = true;
+		ws.fireMessage(audio());
+		expect(usable).not.toHaveBeenCalled();
+		encodedInDtx = false;
+		ws.fireMessage(audio());
+		expect(usable).toHaveBeenCalledTimes(1);
+	});
+
 	it('closes an idle direction after 100 s by default, before the server inactivity close', async () => {
 		const { conn, closed } = await ready();
+		// The last frame comes 1 s after the connection opened, out of step with a check every 25 s.
+		await vi.advanceTimersByTimeAsync(1_000);
 		conn.handleMediaEvent(mediaEvent(1));
 		await vi.advanceTimersByTimeAsync(99_000);
 		expect(closed).toEqual([]);
-		await vi.advanceTimersByTimeAsync(26_000); // the check runs every 25 s
+		// The check runs at least every 5 s, so the close comes well before the server's 120 s.
+		await vi.advanceTimersByTimeAsync(6_000);
 		expect(closed).toEqual(['idle']);
+	});
+
+	it('neither warns nor counts a close that follows its own close()', async () => {
+		const { conn, ws, runtime } = await ready();
+		conn.close();
+		ws.fireClose(1006, '');
+		expect(runtime.logger.warn).not.toHaveBeenCalled();
+		expect(runtime.writeMetric).not.toHaveBeenCalled();
+	});
+
+	it('appends the stall fill only after the audio buffered behind setup has gone out', async () => {
+		const { conn, ws } = await open();
+		ws.fireOpen();
+		decodedFrame = LOUD_FRAME;
+		for (let chunk = 1; chunk <= 10; chunk++) {
+			conn.handleMediaEvent(mediaEvent(chunk));
+			await vi.advanceTimersByTimeAsync(20);
+		}
+		// The source stops while the session is still in setup: nothing is appended yet.
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(ws.sent().filter((m) => m.realtimeInput)).toEqual([]);
+		ws.fireMessage(setupComplete());
+		await vi.advanceTimersByTimeAsync(0);
+		expect(ws.sent().filter((m) => m.realtimeInput)).toHaveLength(1);
+		// The next stall check fills the stall that is still in progress.
+		await vi.advanceTimersByTimeAsync(500);
+		const appended = ws.sent().filter((m) => m.realtimeInput);
+		// The buffered audio first, then the silence of the stall that is still in progress.
+		expect(appended.length).toBeGreaterThanOrEqual(2);
+		const isSilence = (m: any) => [...atob(m.realtimeInput.audio.data)].every((c) => c === '\0');
+		expect(isSilence(appended[0])).toBe(false);
+		expect(isSilence(appended[appended.length - 1])).toBe(true);
+	});
+
+	describe('default pacing', () => {
+		it('passes a stream at about real time through as it arrives', async () => {
+			const { ws, frames } = await ready({ paceLeadMs: undefined });
+			for (let i = 1; i <= 100; i++) {
+				ws.fireMessage(audio());
+				expect(frames).toHaveLength(i);
+				await vi.advanceTimersByTimeAsync(20);
+			}
+		});
+
+		it('paces a burst that runs more than 1 s ahead of real time', async () => {
+			const { ws, frames } = await ready({ paceLeadMs: undefined });
+			for (let i = 0; i < 150; i++) ws.fireMessage(audio());
+			// 3 s of audio at once: about the first second goes out, the rest waits for real time.
+			expect(frames.length).toBeLessThan(150);
+			await vi.advanceTimersByTimeAsync(3_000);
+			expect(frames).toHaveLength(150);
+		});
 	});
 
 	describe('goAway', () => {
@@ -429,6 +501,47 @@ describe('TranslatorConnection on Gemini', () => {
 			expect(closed).toEqual(['remote']);
 		});
 
+		it('waits for a translation that starts a few seconds after the last speech', async () => {
+			const { conn, ws, closed, frames } = await ready();
+			await vi.advanceTimersByTimeAsync(60_000);
+			ws.fireMessage({ goAway: { timeLeft: '50s' } });
+			// The source speaks its last sentence for 1 s, then goes quiet.
+			decodedFrame = LOUD_FRAME;
+			for (let chunk = 1; chunk <= 50; chunk++) {
+				conn.handleMediaEvent(mediaEvent(chunk));
+				await vi.advanceTimersByTimeAsync(20);
+			}
+			// Its translation starts 3 s later (Gemini: about 2 s after the speech).
+			await vi.advanceTimersByTimeAsync(3_000);
+			expect(closed).toEqual([]);
+			for (let i = 0; i < 10; i++) {
+				ws.fireMessage(audio());
+				await vi.advanceTimersByTimeAsync(100);
+			}
+			expect(frames.length).toBeGreaterThan(0);
+			expect(closed).toEqual([]);
+			await vi.advanceTimersByTimeAsync(GO_AWAY_QUIET_MS);
+			expect(closed).toEqual(['remote']);
+		});
+
+		it('closes after the quiet period while the source keeps sending silent frames', async () => {
+			const { conn, ws, closed } = await ready();
+			await vi.advanceTimersByTimeAsync(60_000);
+			ws.fireMessage({ goAway: { timeLeft: '50s' } });
+			decodedFrame = SILENT_FRAME;
+			let chunk = 1;
+			for (; chunk <= (GO_AWAY_QUIET_MS - GO_AWAY_CHECK_MS) / 20; chunk++) {
+				conn.handleMediaEvent(mediaEvent(chunk));
+				await vi.advanceTimersByTimeAsync(20);
+			}
+			expect(closed).toEqual([]);
+			for (const end = chunk + (2 * GO_AWAY_CHECK_MS) / 20; chunk < end; chunk++) {
+				conn.handleMediaEvent(mediaEvent(chunk));
+				await vi.advanceTimersByTimeAsync(20);
+			}
+			expect(closed).toEqual(['remote']);
+		});
+
 		it('with no time left named, closes 45 s after the goAway at the latest', async () => {
 			const { conn, ws, closed, runtime } = await ready();
 			await vi.advanceTimersByTimeAsync(60_000);
@@ -471,13 +584,14 @@ describe('TranslatorConnection on Gemini', () => {
 
 		it('with pacing on, waits for the queued frames to play out', async () => {
 			const { ws, closed, frames } = await ready({ paceLeadMs: 100 });
-			// About 3 s of translated audio in one burst: the pacer releases it at real time.
-			for (let i = 0; i < 150; i++) ws.fireMessage(audio());
+			// About 8 s of translated audio in one burst, longer than the quiet period: the pacer releases it at
+			// real time.
+			for (let i = 0; i < 400; i++) ws.fireMessage(audio());
 			ws.fireMessage({ goAway: { timeLeft: '50s' } });
 			await vi.advanceTimersByTimeAsync(GO_AWAY_QUIET_MS + GO_AWAY_CHECK_MS);
 			expect(closed).toEqual([]);
-			await vi.advanceTimersByTimeAsync(3_000 + TALK_TIMEOUT_MS + GO_AWAY_CHECK_MS);
-			expect(frames).toHaveLength(150);
+			await vi.advanceTimersByTimeAsync(8_000 - GO_AWAY_QUIET_MS + TALK_TIMEOUT_MS + GO_AWAY_CHECK_MS);
+			expect(frames).toHaveLength(400);
 			expect(closed).toEqual(['remote']);
 		});
 
@@ -497,6 +611,14 @@ describe('TranslatorConnection on Gemini', () => {
 			// 15 s after the goAway (20 s minus the 5 s margin), within one 200 ms step.
 			expect(Date.now() - goAwayAt).toBeGreaterThanOrEqual(15_000);
 			expect(Date.now() - goAwayAt).toBeLessThan(15_000 + 400);
+		});
+
+		it('leaves no timer behind when it closes after a goAway', async () => {
+			const { conn, ws } = await ready();
+			ws.fireMessage({ goAway: { timeLeft: '50s' } });
+			expect(vi.getTimerCount()).toBeGreaterThan(0);
+			conn.close();
+			expect(vi.getTimerCount()).toBe(0);
 		});
 
 		it('a second goAway changes nothing', async () => {

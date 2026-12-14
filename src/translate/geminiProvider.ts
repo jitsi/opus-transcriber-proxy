@@ -17,7 +17,7 @@
 // The wire protocol of Google's live speech-to-speech translation model (gemini-4-live-translate) on the
 // Gemini Live API (BidiGenerateContent). Worker-safe (no Node imports). ./provider.ts builds the spec.
 //
-// Measured against the live API (2026-12-11):
+// Measured against the live API:
 // - The client sends `setup` on open and the server answers `setupComplete` in 0.1-0.25 s. Audio goes as
 //   `realtimeInput.audio`; `audio/pcm;rate=24000` works as well as the documented 16 kHz, so the proxy
 //   sends the 24 kHz PCM it decodes for the other providers.
@@ -57,7 +57,7 @@ const INPUT_MIME_TYPE = 'audio/pcm;rate=24000';
 
 /**
  * The target languages of gemini-4-live-translate, from https://aistudio.google.com/docs/live-api/live-translate
- * (2026-12): 78 languages in 79 codes, since Norwegian is listed under both `no` and `nb`.
+ * as listed when this was written: 78 languages in 79 codes, since Norwegian is listed under both `no` and `nb`.
  */
 export const GEMINI_TARGET_LANGUAGES: readonly string[] = [
 	'af',
@@ -293,9 +293,18 @@ export function parseGeminiMessage(message: unknown): TranslationProviderEvent[]
 }
 
 /**
+ * Whether a close is the documented inactivity close (1008 after 120 s with no client message): a provider
+ * drop like xAI's idle drop, not a failure.
+ */
+export function geminiInactivityClose(code: number | undefined, reason: string | undefined): boolean {
+	return code === 1008 && /inactivity/i.test(reason ?? '');
+}
+
+/**
  * The failure a close frame reports, or undefined for a close that is not one. 1007 (invalid argument) is a
  * setup the server refused, for example a bad language code; 1008 is a policy close, a failure unless it is
- * the documented inactivity close (120 s with no client message), which is a provider drop like xAI's.
+ * the inactivity close (geminiInactivityClose); 1011 (internal error) and 1013 (try again later) are server
+ * failures.
  */
 export function geminiCloseFailure(code: number | undefined, reason: string | undefined): string | undefined {
 	const text = reason || 'no reason';
@@ -305,7 +314,7 @@ export function geminiCloseFailure(code: number | undefined, reason: string | un
 	if (code === 1008 && /not found|not supported/i.test(text)) {
 		return `Gemini does not know the model (check GEMINI_TRANSLATION_MODEL) (close 1008): ${text}`;
 	}
-	if (code === 1008 && !/inactivity/i.test(text)) return `Gemini closed the session (close 1008): ${text}`;
+	if (code === 1008 && !geminiInactivityClose(code, reason)) return `Gemini closed the session (close 1008): ${text}`;
 	// Server errors and overload (internal error, try again later).
 	if (code === 1011 || code === 1013) return `Gemini closed the session (close ${code}): ${text}`;
 	return undefined;

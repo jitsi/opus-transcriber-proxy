@@ -102,6 +102,8 @@ export class TranslatorProxy extends Emitter {
 	 * until the next `sources` event happens to arrive.
 	 */
 	private desired: Map<string, Map<string, string>> = new Map();
+	// Pairs of requests already warned about as mapping to one language (see handleSources), to warn once each.
+	private readonly warnedDuplicateRequests = new Set<string>();
 
 	/** `${source}.${language}` -> { notBefore, backoffMs } for directions whose connection failed. */
 	private reopenBackoff: Map<string, { notBefore: number; backoffMs: number }> = new Map();
@@ -317,6 +319,18 @@ export class TranslatorProxy extends Emitter {
 			if (byLanguage === undefined) {
 				byLanguage = new Map<string, string>();
 				desired.set(inputSourceName, byLanguage);
+			}
+			// Two requests that the provider maps to one language (Gemini: `pt` and `pt-BR`, `zh` and `zh-CN`) share
+			// one direction, whose output tag is one of them: the other output source gets nothing.
+			const previous = byLanguage.get(language);
+			if (previous !== undefined && previous !== request) {
+				const key = `${previous}\n${request}`;
+				if (!this.warnedDuplicateRequests.has(key)) {
+					this.warnedDuplicateRequests.add(key);
+					this.runtime.logger.warn(
+						`sources: requests "${previous}" and "${request}" map to the same language (${language}); only "${request}" is served`,
+					);
+				}
 			}
 			byLanguage.set(language, request);
 		}
