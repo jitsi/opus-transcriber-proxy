@@ -27,8 +27,8 @@ import type { ISessionParameters } from '../../src/utils';
 // State that the config mock reads. vi.hoisted makes it available to the hoisted vi.mock factory.
 const providerState = vi.hoisted(() => ({ defaultProvider: 'openai' as string | null }));
 
-// The /agent proxies server.ts created, with the handlers it registered on each.
-const agentSessions = vi.hoisted(() => [] as Array<{ handlers: Record<string, (...args: any[]) => void> }>);
+// The /agent proxies server.ts created, with the options it gave each and the handlers it registered on it.
+const agentSessions = vi.hoisted(() => [] as Array<{ options: any; handlers: Record<string, (...args: any[]) => void> }>);
 
 // ── Mock all server.ts dependencies before the module loads ──────────────────
 // Note: vi.mock() factories are hoisted – no references to outer variables allowed.
@@ -140,17 +140,44 @@ vi.mock('../../src/TranslatorConnection', () => ({
 	normalizeTargetLanguage: (lang: string) => lang,
 }));
 
+vi.mock('../../src/agent/endpointSocket', () => ({ openEndpointSocket: vi.fn() }));
+
 vi.mock('../../src/agentproxy', () => ({
 	CLOSE_CODE_ENDPOINT_UNREACHABLE: 4002,
+	ENDPOINT_UNREACHABLE: 'endpoint unreachable',
 	// Plain class (not vi.fn) so mockReset doesn't clear the implementation.
 	AgentProxy: class {
 		handlers: Record<string, (...args: any[]) => void> = {};
-		constructor() {
+		constructor(_ws: unknown, public options: any) {
 			agentSessions.push(this);
 		}
 		on(event: string, handler: (...args: any[]) => void) {
 			this.handlers[event] = handler;
 		}
+	},
+}));
+
+// The status reports server.ts gave the provisioning client, as their arguments.
+const statusReports = vi.hoisted(() => [] as unknown[][]);
+
+vi.mock('../../src/agent/ProvisioningClient', () => ({
+	// Plain class (not vi.fn) so mockReset doesn't clear the implementation.
+	ProvisioningClient: class {
+		enabled = true;
+		async report(...args: unknown[]) {
+			statusReports.push(args);
+		}
+	},
+}));
+
+// A name under .invalid has no address; any other resolves to a public one.
+vi.mock('node:dns/promises', () => ({
+	// Plain function (not vi.fn) so mockReset doesn't clear the implementation.
+	lookup: async (host: string) => {
+		if (host.endsWith('.invalid')) {
+			throw new Error(`getaddrinfo ENOTFOUND ${host}`);
+		}
+		return [{ address: '93.184.216.34' }];
 	},
 }));
 
@@ -167,6 +194,8 @@ import { TranscriberProxy } from '../../src/transcriberproxy';
 import http from 'http';
 import { WebSocketServer } from 'ws';
 import { sessionManager } from '../../src/SessionManager';
+import { getInstruments } from '../../src/telemetry/instruments';
+import { openEndpointSocket } from '../../src/agent/endpointSocket';
 import logger from '../../src/logger';
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -605,6 +634,9 @@ describe('HTTP request handler', () => {
 			allowEndpointParam: true,
 			requireWss: true,
 			allowedHosts: [],
+			deniedHosts: [],
+			allowedPorts: [],
+			dialTimeoutMs: 10000,
 			allowPrivateEndpoints: true, // skips the endpoint guard's DNS lookup
 			paceLeadMs: 0,
 		};
@@ -631,6 +663,133 @@ describe('HTTP request handler', () => {
 		}
 	});
 
+	describe('the limits on the /agent dial', () => {
+		/**
+		 * Upgrades /agent for `endpoint` (the dev parameter) under the given agent settings, runs `check` with the
+		 * bridge socket the upgrade was answered with, and puts the config back.
+		 */
+		async function upgradeAgent(agent: Record<string, unknown>, endpoint: string, check: (bridgeWs: ReturnType<typeof makeMockWs>) => Promise<void>) {
+			const original = {
+				enableAgent: (mockedConfig as any).enableAgent,
+				agent: (mockedConfig as any).agent,
+				handleUpgrade: wss.handleUpgrade,
+			};
+			(mockedConfig as any).enableAgent = true;
+			(mockedConfig as any).agent = {
+				sharedSecret: '',
+				allowUnauthenticated: true,
+				allowEndpointParam: true,
+				requireWss: true,
+				allowedHosts: [],
+				deniedHosts: [],
+				allowedPorts: [],
+				dialTimeoutMs: 10000,
+				allowPrivateEndpoints: true, // skips the endpoint guard's DNS lookup
+				paceLeadMs: 0,
+				...agent,
+			};
+			const bridgeWs = makeMockWs();
+			wss.handleUpgrade = (_req: unknown, _socket: unknown, _head: unknown, done: (ws: unknown) => void) => done(bridgeWs);
+			// mockReset (vitest config) clears the instruments mock before each test; a refused dial is counted.
+			vi.mocked(getInstruments).mockReturnValue({ agentDialFailuresTotal: { add: vi.fn() } } as any);
+			agentSessions.length = 0;
+
+			try {
+				upgradeHandler(
+					{ url: `/agent?sessionId=s1&endpoint=${encodeURIComponent(endpoint)}`, method: 'GET', headers: { host: 'localhost' } },
+					{ write: vi.fn(), destroy: vi.fn() },
+					Buffer.alloc(0),
+				);
+				await check(bridgeWs);
+			} finally {
+				agentSessions.forEach((session) => session.handlers.closed?.());
+				(mockedConfig as any).enableAgent = original.enableAgent;
+				(mockedConfig as any).agent = original.agent;
+				wss.handleUpgrade = original.handleUpgrade;
+			}
+		}
+
+		it('gives the endpoint socket the dial timeout as its deadline to open, and logs when it passes', async () => {
+			await upgradeAgent({ dialTimeoutMs: 4321 }, 'wss://agent.example/ws', async () => {
+				await vi.waitFor(() => expect(agentSessions).toHaveLength(1));
+
+				agentSessions[0].options.createEndpointWebSocket('wss://agent.example/ws');
+
+				expect(openEndpointSocket).toHaveBeenCalledWith('wss://agent.example/ws', expect.any(Object), 4321, expect.any(Function));
+				// `ws`'s own timeout counts idle time only, so it is not what bounds the dial.
+				expect(vi.mocked(openEndpointSocket).mock.calls[0][1]).not.toHaveProperty('handshakeTimeout');
+
+				vi.mocked(openEndpointSocket).mock.calls[0][3]();
+
+				expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('endpoint did not open within 4321 ms'));
+			});
+		});
+
+		it('closes the bridge leg with the terminal code for a port outside the list, naming the port, and dials nothing', async () => {
+			await upgradeAgent({ allowedPorts: [443] }, 'wss://agent.example:8443/ws', async (bridgeWs) => {
+				await vi.waitFor(() => expect(bridgeWs.close).toHaveBeenCalled());
+
+				expect(bridgeWs.close).toHaveBeenCalledWith(4002, 'Agent endpoint port 8443 is not in the configured port list (host=agent.example)');
+				expect(agentSessions).toHaveLength(0);
+			});
+		});
+
+		it('dials an endpoint without a port when the list has 443', async () => {
+			await upgradeAgent({ allowedPorts: [443] }, 'wss://agent.example/ws', async (bridgeWs) => {
+				await vi.waitFor(() => expect(agentSessions).toHaveLength(1));
+
+				expect(bridgeWs.close).not.toHaveBeenCalled();
+			});
+		});
+
+		it('closes the bridge leg for a denied host that the allowlist accepts as for an unreachable one, and logs the cause', async () => {
+			await upgradeAgent({ allowedHosts: ['agent.example'], deniedHosts: ['agent.example'] }, 'wss://agent.example/ws', async (bridgeWs) => {
+				await vi.waitFor(() => expect(bridgeWs.close).toHaveBeenCalled());
+
+				// Neither the list nor the host is named in what leaves the relay.
+				expect(bridgeWs.close).toHaveBeenCalledWith(4002, 'endpoint unreachable');
+				expect(agentSessions).toHaveLength(0);
+				expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('endpoint host is in AGENT_DENIED_HOSTS (host=agent.example)'));
+			});
+		});
+
+		it('answers a denied host as any other host where the port list or the allowlist refuses it first', async () => {
+			await upgradeAgent({ deniedHosts: ['agent.example'], allowedPorts: [443] }, 'wss://agent.example:8443/ws', async (bridgeWs) => {
+				await vi.waitFor(() => expect(bridgeWs.close).toHaveBeenCalled());
+
+				expect(bridgeWs.close).toHaveBeenCalledWith(4002, 'Agent endpoint port 8443 is not in the configured port list (host=agent.example)');
+				expect(agentSessions).toHaveLength(0);
+			});
+			await upgradeAgent({ deniedHosts: ['agent.example'], allowedHosts: ['other.example'] }, 'wss://agent.example/ws', async (bridgeWs) => {
+				await vi.waitFor(() => expect(bridgeWs.close).toHaveBeenCalled());
+
+				expect(bridgeWs.close).toHaveBeenCalledWith(4002, 'Agent endpoint host is not in the configured allowlist (host=agent.example)');
+				expect(agentSessions).toHaveLength(0);
+			});
+		});
+
+		it('refuses a denied address in its IPv4-mapped IPv6 spelling, private endpoints allowed or not', async () => {
+			for (const allowPrivateEndpoints of [true, false]) {
+				await upgradeAgent({ deniedHosts: ['203.0.113.5'], allowPrivateEndpoints }, 'wss://[::ffff:203.0.113.5]/ws', async (bridgeWs) => {
+					await vi.waitFor(() => expect(bridgeWs.close).toHaveBeenCalled());
+
+					expect(bridgeWs.close).toHaveBeenCalledWith(4002, 'endpoint unreachable');
+					expect(agentSessions).toHaveLength(0);
+				});
+			}
+		});
+
+		it('closes the bridge leg with the terminal code for an endpoint URL with credentials, without repeating them', async () => {
+			await upgradeAgent({}, 'wss://user:s3cret@agent.example/ws', async (bridgeWs) => {
+				await vi.waitFor(() => expect(bridgeWs.close).toHaveBeenCalled());
+
+				expect(bridgeWs.close).toHaveBeenCalledWith(4002, 'agent endpoint URL must not contain credentials (use endpoint.authorization)');
+				expect(agentSessions).toHaveLength(0);
+				expect(JSON.stringify(vi.mocked(logger.warn).mock.calls)).not.toContain('s3cret');
+			});
+		});
+	});
+
 	it('still returns OK on GET /health', () => {
 		const res = makeMockRes();
 
@@ -638,5 +797,141 @@ describe('HTTP request handler', () => {
 
 		expect(res.writeHead).toHaveBeenCalledWith(200);
 		expect(res.end).toHaveBeenCalledWith('OK');
+	});
+
+	describe('the failure code on an /agent status report', () => {
+		/**
+		 * Upgrades /agent for agent-1 with `endpoint` (the dev parameter) under the given agent settings, runs `check`,
+		 * and puts the config back.
+		 */
+		async function upgradeAgent(
+			endpoint: string,
+			check: (bridgeWs: ReturnType<typeof makeMockWs>) => Promise<void>,
+			agent: Record<string, unknown> = {},
+		) {
+			const original = {
+				enableAgent: (mockedConfig as any).enableAgent,
+				agent: (mockedConfig as any).agent,
+				handleUpgrade: wss.handleUpgrade,
+			};
+			(mockedConfig as any).enableAgent = true;
+			(mockedConfig as any).agent = {
+				sharedSecret: '',
+				allowUnauthenticated: true,
+				allowEndpointParam: true,
+				requireWss: true,
+				allowedHosts: [],
+				deniedHosts: [],
+				allowedPorts: [],
+				dialTimeoutMs: 10000,
+				allowPrivateEndpoints: true, // skips the endpoint guard's DNS lookup
+				paceLeadMs: 0,
+				...agent,
+			};
+			const bridgeWs = makeMockWs();
+			wss.handleUpgrade = (_req: unknown, _socket: unknown, _head: unknown, done: (ws: unknown) => void) => done(bridgeWs);
+			// mockReset (vitest config) clears the instruments mock before each test; a refused dial is counted.
+			vi.mocked(getInstruments).mockReturnValue({ agentDialFailuresTotal: { add: vi.fn() } } as any);
+			agentSessions.length = 0;
+			statusReports.length = 0;
+
+			try {
+				upgradeHandler(
+					{
+						url: `/agent?sessionId=s1&conference=room%40muc&agentId=agent-1&endpoint=${encodeURIComponent(endpoint)}`,
+						method: 'GET',
+						headers: { host: 'localhost' },
+					},
+					{ write: vi.fn(), destroy: vi.fn() },
+					Buffer.alloc(0),
+				);
+				await check(bridgeWs);
+			} finally {
+				agentSessions.forEach((session) => session.handlers.closed?.());
+				(mockedConfig as any).enableAgent = original.enableAgent;
+				(mockedConfig as any).agent = original.agent;
+				wss.handleUpgrade = original.handleUpgrade;
+			}
+		}
+
+		it('passes on the code a session reports with its failure', async () => {
+			await upgradeAgent('wss://agent.example/ws', async () => {
+				await vi.waitFor(() => expect(agentSessions).toHaveLength(1));
+
+				agentSessions[0].handlers.lifecycle({ state: 'failed', reason: 'endpoint refused: HTTP 401', code: 'endpoint_unavailable' });
+
+				await vi.waitFor(() =>
+					expect(statusReports).toEqual([['room@muc', 'agent-1', 'failed', 'endpoint refused: HTTP 401', 'endpoint_unavailable']]),
+				);
+			});
+		});
+
+		it('sends no code with a state other than failed', async () => {
+			await upgradeAgent('wss://agent.example/ws', async () => {
+				await vi.waitFor(() => expect(agentSessions).toHaveLength(1));
+
+				agentSessions[0].handlers.lifecycle({ state: 'ended', reason: 'agent ended', code: 'protocol_violation' });
+
+				await vi.waitFor(() => expect(statusReports).toEqual([['room@muc', 'agent-1', 'ended', 'agent ended']]));
+			});
+		});
+
+		it('reports a dial config it cannot act on as invalid_config', async () => {
+			await upgradeAgent('ws://agent.example/ws', async (bridgeWs) => {
+				await vi.waitFor(() => expect(bridgeWs.close).toHaveBeenCalled());
+
+				expect(statusReports).toEqual([['room@muc', 'agent-1', 'failed', expect.stringMatching(/must be wss/), 'invalid_config']]);
+				expect(agentSessions).toHaveLength(0);
+			});
+		});
+
+		it('reports an endpoint the guard refuses as invalid_config', async () => {
+			const refused: Array<[string, Record<string, unknown>, RegExp]> = [
+				['wss://other.example/ws', { allowedHosts: ['agents.example.com'] }, /allowlist/],
+				['wss://10.0.0.5/ws', { allowPrivateEndpoints: false }, /non-public/],
+				['wss://agent.example:8443/ws', { allowedPorts: [443] }, /port list/],
+			];
+			for (const [endpoint, agent, reason] of refused) {
+				await upgradeAgent(
+					endpoint,
+					async (bridgeWs) => {
+						await vi.waitFor(() => expect(bridgeWs.close).toHaveBeenCalled());
+
+						expect(statusReports).toEqual([['room@muc', 'agent-1', 'failed', expect.stringMatching(reason), 'invalid_config']]);
+						expect(agentSessions).toHaveLength(0);
+					},
+					agent,
+				);
+			}
+		});
+
+		it('reports a host with no address as endpoint_unavailable, as a failed dial is', async () => {
+			await upgradeAgent(
+				'wss://agent.invalid/ws',
+				async (bridgeWs) => {
+					await vi.waitFor(() => expect(bridgeWs.close).toHaveBeenCalled());
+
+					const reason = 'Agent endpoint host could not be resolved (host=agent.invalid)';
+
+					expect(statusReports).toEqual([['room@muc', 'agent-1', 'failed', reason, 'endpoint_unavailable']]);
+					expect(agentSessions).toHaveLength(0);
+				},
+				{ allowPrivateEndpoints: false },
+			);
+		});
+
+		it('reports a denied host as it does one that does not answer, code included', async () => {
+			await upgradeAgent(
+				'wss://agent.example/ws',
+				async (bridgeWs) => {
+					await vi.waitFor(() => expect(bridgeWs.close).toHaveBeenCalled());
+
+					// The code of a failed dial: invalid_config here would tell the host is on the list.
+					expect(statusReports).toEqual([['room@muc', 'agent-1', 'failed', 'endpoint unreachable', 'endpoint_unavailable']]);
+					expect(agentSessions).toHaveLength(0);
+				},
+				{ deniedHosts: ['agent.example'] },
+			);
+		});
 	});
 });
