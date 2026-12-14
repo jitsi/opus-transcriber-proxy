@@ -295,6 +295,8 @@ describe('TranslatorConnection on Gemini', () => {
 		expect(errors).toEqual([]);
 		expect(closed).toEqual(['remote']);
 		expect(runtime.logger.warn).not.toHaveBeenCalled();
+		expect(runtime.logger.info).toHaveBeenCalledWith(expect.stringMatching(/closed the session .* for inactivity \(close 1008\)/));
+		expect(runtime.writeMetric).not.toHaveBeenCalled();
 	});
 
 	it('warns and counts a close with an unexpected code, and reopens as after any drop', async () => {

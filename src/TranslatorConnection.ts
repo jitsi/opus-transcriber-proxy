@@ -89,14 +89,15 @@ function fromBase64(str: string): Uint8Array {
 /**
  * The text of a provider WebSocket message. OpenAI and xAI send text frames; Gemini sends its JSON in binary
  * frames, which arrive as an ArrayBuffer (the Worker, and Node, whose runtime sets `binaryType`). Anything
- * else goes to JSON.parse as is: null parses to null (ignored as a non-object message), and anything else
- * (a Blob) fails and is logged as a parse failure with its type.
+ * else goes to JSON.parse as its string form: null gives "null", which parses to null (ignored as a
+ * non-object message), and anything else ("[object Blob]") fails and is logged as a parse failure with the
+ * type of the frame.
  */
 function frameText(data: unknown): string {
 	if (typeof data === 'string') return data;
 	if (data instanceof ArrayBuffer) return new TextDecoder().decode(data);
 	if (ArrayBuffer.isView(data)) return new TextDecoder().decode(data);
-	return data as string;
+	return String(data);
 }
 
 // Threshold for "this PCM chunk contains speech, not silence". Int16 PCM
@@ -628,9 +629,17 @@ export class TranslatorConnection {
 					this.doClose(true, 'error');
 					return;
 				}
-				// A close code other than normal (1000), going away (1001) or none (1005), or Gemini's inactivity
-				// close (1008): not a failure the provider spec names, but worth seeing.
-				if (!this.isClosed && !EXPECTED_CLOSE_CODES.has(event.code ?? 1005) && !(event.code === 1008 && /inactivity/i.test(event.reason ?? ''))) {
+				// Gemini's inactivity close (1008): a provider drop like xAI's idle close, not a failure, but logged at
+				// info so it can be seen (the idle close default is meant to come first).
+				const inactivityClose = event.code === 1008 && /inactivity/i.test(event.reason ?? '');
+				if (!this.isClosed && inactivityClose) {
+					this.runtime.logger.info(
+						`[${this.connectionId}] ${provider.name} closed the session for tag ${this.localTag} for inactivity (close 1008): ${boundErrorText(event.reason)}`,
+					);
+				}
+				// A close code other than normal (1000), going away (1001) or none (1005), or the inactivity close: not
+				// a failure the provider spec names, but worth seeing.
+				if (!this.isClosed && !EXPECTED_CLOSE_CODES.has(event.code ?? 1005) && !inactivityClose) {
 					this.logWarn(
 						`${provider.name} closed the session for tag ${this.localTag} with code ${event.code}: ${boundErrorText(event.reason || 'no reason')}`,
 					);
