@@ -381,7 +381,7 @@ export const WORKER_VARS = {
 	GEMINI_MODEL: tunable(str()),
 	GEMINI_LANGUAGE_CODES: tunable(str()),
 	GEMINI_CUSTOM_VOCABULARY: tunable(str()),
-	GEMINI_ROTATE_AFTER_MS: tunable(int(0)),
+	GEMINI_ROTATE_AFTER_MS: tunable(int(0, 500000)),
 
 	// --- Deepgram.
 	DEEPGRAM_API_KEY: { container: def('') },

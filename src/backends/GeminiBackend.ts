@@ -47,8 +47,6 @@ const GEMINI_WS_BASE =
 /** The Live API takes 16 kHz (or 8 kHz) 16-bit mono PCM. */
 const GEMINI_SAMPLE_RATE = 16000;
 
-/** The most terms that `inputAudioTranscription.customVocabulary` takes. */
-const MAX_CUSTOM_VOCABULARY = 1000;
 /** How long a new connection may take to confirm its setup. */
 const SETUP_TIMEOUT_MS = 10_000;
 /** After a hard rotation deadline, rotate even in the middle of an utterance. */
@@ -73,8 +71,13 @@ interface GeminiSocket {
 	closing: boolean;
 	/** Ids are stable across the interims and the final of one utterance. */
 	utteranceId?: string;
-	/** Speech started (ACTIVITY_START or an interim) and its final has not arrived yet. */
-	awaitingFinal: boolean;
+	/** The text of the last interim of the current utterance, for an utterance that gets no final. */
+	lastInterimText?: string;
+	/**
+	 * Utterances that started (ACTIVITY_START, or an interim outside of one) and have no final yet. At
+	 * most 2: the previous utterance and the current one. An older one had no words and gets no final.
+	 */
+	pendingFinals: number;
 	drainTimer?: ReturnType<typeof setTimeout>;
 	/** Frames are handled one after the other: decoding a Blob is async, and the order matters. */
 	inbox: Promise<void>;
@@ -198,7 +201,7 @@ export class GeminiBackend implements TranscriptionBackend {
 			inActivity: false,
 			retiring: false,
 			closing: false,
-			awaitingFinal: false,
+			pendingFinals: 0,
 			inbox: Promise.resolve(),
 		};
 		const ready = new Promise<void>((resolve, reject) => {
@@ -253,11 +256,11 @@ export class GeminiBackend implements TranscriptionBackend {
 				socket.inbox = socket.inbox
 					.then(() => onMessage(event.data))
 					.catch((error) => {
-						// Usually an exception in a transcription callback. The stack frames carry no transcript text.
+						// Usually an exception in a transcription callback. Its message can quote transcript
+						// text, so only the name and the stack frames go to the error log.
 						const frames = (error as Error)?.stack?.split('\n').slice(1, 6).join('\n') ?? '';
-						logger.error(
-							`Failed to handle a Gemini message for tag ${this.tag}: ${(error as Error)?.name ?? 'Error'}: ${boundErrorText((error as Error)?.message ?? error)}\n${frames}`,
-						);
+						logger.error(`Failed to handle a Gemini message for tag ${this.tag}: ${(error as Error)?.name ?? 'Error'}\n${frames}`);
+						logger.debug(`Gemini message handler error for tag ${this.tag}: ${boundErrorText((error as Error)?.message ?? error)}`);
 						this.metric('handler_exception');
 					});
 			});
@@ -278,8 +281,9 @@ export class GeminiBackend implements TranscriptionBackend {
 
 			ws.addEventListener('close', (event) => {
 				const description = `code=${event.code} reason=${boundErrorText(event.reason) || 'none'} wasClean=${event.wasClean}`;
+				const wasReady = socket.ready;
 				// A close that we did not ask for, of the connection in use, ends the backend.
-				const unexpected = !socket.closing && socket === this.active && this.status !== 'closed';
+				const unexpected = wasReady && !socket.closing && socket === this.active && this.status !== 'closed';
 				if (unexpected) {
 					logger.warn(`Gemini WebSocket #${socket.id} closed by the server for tag ${this.tag}: ${description}`);
 				} else {
@@ -289,6 +293,12 @@ export class GeminiBackend implements TranscriptionBackend {
 				if (!settled) {
 					if (!socket.closing) this.metric('setup_closed');
 					fail(new Error(`Gemini WebSocket closed during setup: ${description}`));
+					return;
+				}
+				if (!wasReady) {
+					// The setup failed before this close (an error event, often right before the close, or the
+					// setup timeout). `ready` rejected, and its handler cleans up: connect() throws, or rotate()
+					// tries again.
 					return;
 				}
 				if (unexpected) this.metric('closed');
@@ -305,12 +315,10 @@ export class GeminiBackend implements TranscriptionBackend {
 		if (languageCodes.length > 0) {
 			transcription.languageCodes = languageCodes;
 		}
+		// config.ts keeps at most the 1000 terms that the API takes.
 		const vocabulary = config.gemini.customVocabulary ?? [];
-		if (vocabulary.length > MAX_CUSTOM_VOCABULARY) {
-			logger.warn(`GEMINI_CUSTOM_VOCABULARY has ${vocabulary.length} terms; the API takes ${MAX_CUSTOM_VOCABULARY}, the rest are not sent`);
-		}
 		if (vocabulary.length > 0) {
-			transcription.customVocabulary = vocabulary.slice(0, MAX_CUSTOM_VOCABULARY);
+			transcription.customVocabulary = vocabulary;
 		}
 		const setup = {
 			setup: {
@@ -332,21 +340,22 @@ export class GeminiBackend implements TranscriptionBackend {
 		}
 	}
 
+	/** A connection that completed its setup closed. A replacement that did not is handled by `rotate()`. */
 	private onSocketClosed(socket: GeminiSocket): void {
 		if (socket.drainTimer) clearTimeout(socket.drainTimer);
-		this.retiring.delete(socket);
-		if (socket === this.next) {
-			logger.warn(`Gemini replacement connection #${socket.id} for tag ${this.tag} closed before use`);
-			this.next = undefined;
+		if (this.retiring.delete(socket)) {
+			// The server closed a replaced connection before its last final.
+			this.flushUnfinished(socket, 'replaced connection closed');
 			return;
 		}
 		if (socket !== this.active) {
-			return; // a retired connection
+			return; // closed by closeRetired() or closeAll()
 		}
 		this.active = undefined;
 		if (this.status === 'closed') {
 			return;
 		}
+		this.flushUnfinished(socket, 'connection closed');
 		this.status = 'failed';
 		this.closeAll();
 		this.onClosed?.();
@@ -454,20 +463,41 @@ export class GeminiBackend implements TranscriptionBackend {
 
 	/**
 	 * Flushes a replaced connection and closes it once its last final is in, or after a drain time.
-	 * The final of a pending utterance may come after its ACTIVITY_END, so the connection stays open
-	 * while speech started on it and its final has not arrived.
+	 * The final of an utterance may come after its ACTIVITY_END, and a second utterance may start before
+	 * the final of the first, so the connection stays open while any utterance on it waits for a final.
 	 */
 	private retire(socket: GeminiSocket): void {
 		socket.retiring = true;
 		this.retiring.add(socket);
 		this.sendStreamEnd(socket);
-		socket.drainTimer = setTimeout(() => this.closeRetired(socket), DRAIN_TIMEOUT_MS);
+		socket.drainTimer = setTimeout(() => {
+			this.flushUnfinished(socket, 'drain timeout');
+			this.closeRetired(socket);
+		}, DRAIN_TIMEOUT_MS);
 		unrefTimer(socket.drainTimer);
 	}
 
 	private closeRetired(socket: GeminiSocket): void {
 		this.retiring.delete(socket);
 		this.closeSocket(socket);
+	}
+
+	/**
+	 * Ends an utterance that has interims and gets no final: the server closed the connection, the drain
+	 * time of a replaced connection ran out, or the final was empty. The last interim becomes the final,
+	 * so that the speech is not lost and the interims sent for the message id are finalized.
+	 */
+	private flushUnfinished(socket: GeminiSocket, reason: string): void {
+		const text = socket.lastInterimText;
+		const id = socket.utteranceId;
+		socket.lastInterimText = undefined;
+		socket.utteranceId = undefined;
+		if (!text || !id) return;
+		logger.warn(
+			`Gemini connection #${socket.id} for tag ${this.tag}: no final for an utterance (${reason}); sending its last interim as the final`,
+		);
+		this.metric('final_missing');
+		this.onCompleteTranscription?.(this.createTranscriptionMessage(text, id, false));
 	}
 
 	// ---- messages ------------------------------------------------------------------------------
@@ -505,7 +535,8 @@ export class GeminiBackend implements TranscriptionBackend {
 			const text = interim.text.trim();
 			if (text) {
 				socket.utteranceId ??= crypto.randomUUID();
-				socket.awaitingFinal = true;
+				socket.lastInterimText = text;
+				if (socket.pendingFinals === 0) socket.pendingFinals = 1;
 				// A replaced connection sends only its final: its interims would interleave with the new connection's.
 				if (!socket.retiring) this.onInterimTranscription?.(this.createTranscriptionMessage(text, socket.utteranceId, true));
 			}
@@ -513,14 +544,17 @@ export class GeminiBackend implements TranscriptionBackend {
 
 		if (final && typeof final.text === 'string') {
 			const text = final.text.trim();
-			const id = socket.utteranceId ?? crypto.randomUUID();
-			socket.utteranceId = undefined;
-			socket.awaitingFinal = false;
+			socket.pendingFinals = Math.max(0, socket.pendingFinals - 1);
 			if (text) {
+				const id = socket.utteranceId ?? crypto.randomUUID();
+				socket.utteranceId = undefined;
+				socket.lastInterimText = undefined;
 				logger.debug(`Received final transcription from Gemini for ${this.tag}: ${text}`);
 				this.onCompleteTranscription?.(this.createTranscriptionMessage(text, id, false, final.languageCode || undefined));
+			} else {
+				this.flushUnfinished(socket, 'empty final');
 			}
-			if (socket.retiring) {
+			if (socket.retiring && socket.pendingFinals === 0) {
 				this.closeRetired(socket);
 				return;
 			}
@@ -529,19 +563,17 @@ export class GeminiBackend implements TranscriptionBackend {
 		const activity = message.voiceActivity?.type;
 		if (activity === 'ACTIVITY_START') {
 			socket.inActivity = true;
-			socket.awaitingFinal = true;
+			socket.pendingFinals = Math.min(socket.pendingFinals + 1, 2);
 		} else if (activity === 'ACTIVITY_END') {
 			socket.inActivity = false;
-			if (socket.retiring) {
-				// Speech that produced no words gets no final: the drain timer closes the connection then.
-				if (!socket.awaitingFinal) this.closeRetired(socket);
-			} else if (socket === this.active && this.rotateWanted) {
+			// While a retry waits for its delay, a pause does not start another attempt.
+			if (socket === this.active && this.rotateWanted && !this.rotateRetryTimer) {
 				this.rotate('soft limit, end of speech');
 			}
 		}
 
 		if (message.goAway !== undefined && socket === this.active) {
-			logger.info(`Gemini sent goAway for tag ${this.tag}: ${JSON.stringify(message.goAway)}`);
+			logger.info(`Gemini sent goAway for tag ${this.tag}: timeLeft=${boundErrorText(String(message.goAway?.timeLeft ?? 'unknown'))}`);
 			this.rotate('goAway', true);
 		}
 	}

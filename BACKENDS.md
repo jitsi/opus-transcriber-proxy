@@ -78,7 +78,7 @@ GEMINI_API_KEY=your-key-here               # an AI Studio (Gemini API) key
 GEMINI_MODEL=gemini-transcribe-live-1      # default
 GEMINI_LANGUAGE_CODES=en-US,bg-BG          # optional BCP-47 hints; empty = automatic detection
 GEMINI_CUSTOM_VOCABULARY=Jitsi,jicofo      # optional terms to bias the recognition to
-GEMINI_ROTATE_AFTER_MS=480000              # replace the connection after 8 minutes (see below)
+GEMINI_ROTATE_AFTER_MS=480000              # replace the connection after 8 minutes (60000..500000, or 0; see below)
 
 PROVIDERS_PRIORITY=gemini,openai,deepgram
 ```
@@ -104,21 +104,38 @@ that, make before break:
 1. After `GEMINI_ROTATE_AFTER_MS`, the backend starts the replacement at once if nobody speaks.
    Otherwise it waits for the next `ACTIVITY_END`. 60 s after `GEMINI_ROTATE_AFTER_MS`, or at a
    `goAway`, it starts the replacement in any case. `GEMINI_ROTATE_AFTER_MS=0` disables only the timed
-   replacement.
+   replacement. Other values are moved into 60000..500000 with a warning: a shorter period replaces
+   the connection all the time, and with a longer one the 60 s deadline comes too close to the
+   10-minute close.
 2. It opens a new connection and moves the audio to it after its `setupComplete`.
-3. It sends `audioStreamEnd` on the old connection. The old connection can still deliver its last
-   final, and its interims are not forwarded. The backend closes it after that final, or after 5 s.
-   If no speech started on it after its last final (no `ACTIVITY_START`, no interim), it closes at its
-   `ACTIVITY_END`.
+3. It sends `audioStreamEnd` on the old connection. The old connection can still deliver the finals
+   of the utterances that started on it, and its interims are not forwarded. The backend counts
+   these utterances (at most two: speech can start again while the new connection does its setup).
+   It closes the old connection after the last of their finals, or after 5 s.
 4. If the new connection fails, or does not confirm its setup within 10 s, the old connection stays
    in use. The backend tries again after 5 s, at the next pause in speech until the 60 s deadline.
+   A pause during the 5 s does not start an attempt.
 5. If the old connection closes before the new one is ready, the backend reports `onClosed`, and the
    new connection is closed too.
 
-Metrics: `gemini_connection_rotated` counts the replacements, and `gemini_api_error` with
-`errorType=rotation_failed` counts the failed attempts. Other `errorType` values: `setup_timeout`,
-`setup_closed`, `closed` (the server closed the connection in use), `websocket_error`, `api_error`,
-`handler_exception`.
+**Utterances with no final:** when an utterance has interims and gets no final, the backend sends its
+last interim as the final, with the same `message_id`. This occurs when the final is empty, when the
+server closes the connection, and when a replaced connection reaches its 5 s limit.
+
+Metrics: `gemini_connection_rotated` counts the replacements. `gemini_api_error` counts the failures,
+by `errorType`:
+- `connection_failed`: the WebSocket could not be created.
+- `websocket_error`: an error event on a connection.
+- `setup_timeout`, `setup_closed`: a new connection did not confirm its setup.
+- `api_error`: an error frame from the API.
+- `closed`: the server closed the connection in use.
+- `rotation_failed`: a replacement failed. The cause is counted too, so one failed replacement
+  counts two times (for example `websocket_error` and `rotation_failed`).
+- `final_missing`: an utterance got its last interim as the final (see above).
+- `handler_exception`: a transcription callback threw an exception.
+
+A failed connection gives no HTTP status (the global `WebSocket` does not show the upgrade
+response), so the log cannot tell a bad key from a network failure. The close code is logged.
 
 **Message ids:** the interims and the final of one utterance have the same `message_id`.
 
@@ -369,8 +386,8 @@ If your backend stores the result as a side effect for use in `connect()` (like 
 stores `negotiatedFormat` to build the WebSocket URL), that side effect will be re-applied when
 `getDesiredAudioFormat` is called on the new backend instance, so the behaviour is correct.
 
-**PCM mode (default):** Return `{ encoding: 'l16', sampleRate: 24000 }` to receive decoded
-24 kHz, 16-bit, mono PCM. Used by OpenAI and Gemini.
+**PCM mode (default):** Return `{ encoding: 'l16', sampleRate: <rate> }` to receive decoded
+16-bit mono PCM at that rate. OpenAI uses 24 kHz; Gemini, Mistral and xAI (`l16`) use 16 kHz.
 
 **Raw pass-through mode:** Return the input encoding unchanged (mirror `inputFormat.encoding`)
 to skip decoding entirely. Useful when the provider natively supports the client's format.
@@ -379,7 +396,7 @@ Deepgram uses this for `opus` and `ogg` input, avoiding unnecessary decode/re-en
 Example implementations:
 
 ```typescript
-// Always want PCM (OpenAI, Gemini)
+// Always want PCM (OpenAI)
 getDesiredAudioFormat(_inputFormat: AudioFormat): AudioFormat {
   return { encoding: 'l16', sampleRate: 24000 };
 }
@@ -709,7 +726,7 @@ Check logs for specific error messages. Common issues:
 ### High Latency
 
 - **OpenAI:** Check network latency to OpenAI servers
-- **Gemini:** Adjust `AUDIO_CHUNK_DURATION_MS` in `GeminiBackend.ts`
+- **Gemini:** The final comes about 0.3-0.8 s after the end of speech. Look at the network latency to `generativelanguage.googleapis.com`
 
 ### Poor Quality
 

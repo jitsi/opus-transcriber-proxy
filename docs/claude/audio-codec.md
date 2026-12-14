@@ -46,7 +46,7 @@ native deployment never loads the WASM files and a WASM deployment never require
 - Implements `AudioDecoder` with packet-loss concealment logic
 - Wraps the low-level `OpusDecoder`; handles gap detection and concealment frames
 - A chunk gap gives one concealment frame before the packet: lost frames x the size of the last decoded frame, but not more than the timestamp gap and not more than 120 ms. A gap of any length thus adds at most 120 ms of audio. Silence (DTX) is not a gap (the chunks stay consecutive), so nothing is added for it
-- Decodes Opus frames to mono PCM at a configurable output rate (default 24kHz; 16kHz when requested by the xAI backend). Supported rates: 8/12/16/24/48kHz
+- Decodes Opus frames to mono PCM at a configurable output rate (default 24kHz; 16kHz when requested by the Gemini, Mistral or xAI backend). Supported rates: 8/12/16/24/48kHz
 
 **L16Decoder** (`src/L16Decoder.ts`)
 - Implements `AudioDecoder` for raw PCM l16 input

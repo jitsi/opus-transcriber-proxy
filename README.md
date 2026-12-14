@@ -99,8 +99,8 @@ Set environment variables or use a `.env` file:
 | `DEEPGRAM_MIP_OPT_OUT` | `false` | `true` opts out of Deepgram's Model Improvement Program (adds `mip_opt_out=true`). Overridable per-connection via the `deepgram_mip_opt_out` URL query param. See https://dpgr.am/deepgram-mip |
 | `GEMINI_MODEL` | `gemini-transcribe-live-1` | Gemini transcription model (Live API) |
 | `GEMINI_LANGUAGE_CODES` | (auto) | Comma-separated BCP-47 hints (e.g. `en-US,bg-BG`); omit for auto-detect with code-switching |
-| `GEMINI_CUSTOM_VOCABULARY` | (none) | Comma-separated terms to bias recognition to. A term cannot contain a comma. The API takes up to 1000 terms; the backend sends the first 1000 and logs a warning |
-| `GEMINI_ROTATE_AFTER_MS` | `480000` | Replace the Live API connection (10-minute limit) after this time, at a pause in speech. `0` disables the timed replacement (a `goAway` from the server still replaces the connection) |
+| `GEMINI_CUSTOM_VOCABULARY` | (none) | Comma-separated terms to bias recognition to. A term cannot contain a comma. The API takes up to 1000 terms; only the first 1000 are sent, with a warning at startup |
+| `GEMINI_ROTATE_AFTER_MS` | `480000` | Replace the Live API connection (10-minute limit) after this time, at a pause in speech. `0` disables the timed replacement (a `goAway` from the server still replaces the connection). Other values are moved into `60000`..`500000` with a warning |
 | `MISTRAL_MODEL` | `voxtral-mini-transcribe-realtime-3` | Mistral Voxtral realtime model |
 | `XAI_LANGUAGE` | (auto) | Language code (e.g. `en`, `fr`); omit for auto-detect |
 | `XAI_DIARIZE` | `false` | Enable speaker diarization |
@@ -337,7 +337,7 @@ after it can have any `chunk`.
 |----------|----------|
 | **OpenAI** | Server VAD, confidence scores, streaming |
 | **Deepgram** | Punctuation, diarization, code-switching, streaming |
-| **Gemini** | Multimodal, multilingual |
+| **Gemini** | Dedicated transcription model, interims, multilingual with code-switching |
 | **xAI** | Smart turn detection, diarization, language auto-detect, streaming |
 | **Mistral** | Voxtral realtime, multilingual, streaming |
 

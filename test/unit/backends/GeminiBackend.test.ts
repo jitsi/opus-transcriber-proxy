@@ -16,13 +16,14 @@
 
 /**
  * Tests for GeminiBackend (gemini-transcribe-live-1 over the Live API).
- * The server messages in these tests have the shapes that the live API sent on 2026-12-10.
+ * The server messages in these tests have the shapes that the live API sends.
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { GeminiBackend } from '../../../src/backends/GeminiBackend';
 import logger from '../../../src/logger';
 import { config } from '../../../src/config';
+import { writeMetric } from '../../../src/metrics';
 import { mockGlobalWebSocket, type MockWebSocketInstance } from '../../helpers/websocket-mock';
 import type { TranscriptionMessage } from '../../../src/transcriberproxy';
 
@@ -57,6 +58,15 @@ const interim = (text: string) => JSON.stringify({ serverContent: { interimInput
 const final = (text: string, languageCode = 'en') => JSON.stringify({ serverContent: { inputTranscription: { text, languageCode } } });
 const activity = (type: 'ACTIVITY_START' | 'ACTIVITY_END') =>
 	JSON.stringify({ serverContent: {}, voiceActivity: { type, audioOffset: '1s' } });
+const goAway = () => JSON.stringify({ goAway: { timeLeft: '10s' } });
+
+/** The errorType values of the gemini_api_error metric, in order. */
+const errorTypes = () =>
+	vi
+		.mocked(writeMetric)
+		.mock.calls.filter(([, m]) => m.name === 'gemini_api_error')
+		.map(([, m]) => (m as { errorType?: string }).errorType);
+const rotations = () => vi.mocked(writeMetric).mock.calls.filter(([, m]) => m.name === 'gemini_connection_rotated').length;
 
 describe('GeminiBackend', () => {
 	let mockWsManager: { mockWs: MockWebSocketInstance; unmock: () => void };
@@ -152,18 +162,6 @@ describe('GeminiBackend', () => {
 			b.close();
 		});
 
-		it('sends at most 1000 custom vocabulary terms', async () => {
-			config.gemini.customVocabulary = Array.from({ length: 1001 }, (_, i) => `term${i}`);
-			const backend = new GeminiBackend('test-tag', { id: 'p' });
-			void backend.connect({});
-			mockWsManager.mockWs.simulateOpen();
-			const vocabulary = sent(mockWsManager.mockWs)[0].setup.inputAudioTranscription.customVocabulary;
-			expect(vocabulary).toHaveLength(1000);
-			expect(vocabulary.at(-1)).toBe('term999');
-			expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('1001 terms'));
-			backend.close();
-		});
-
 		it('encodes the API key in the URL', async () => {
 			config.gemini.apiKey = 'a#b&c';
 			try {
@@ -189,6 +187,22 @@ describe('GeminiBackend', () => {
 			mockWsManager.mockWs.simulateClose(1008, 'models/x is not found');
 			await expect(p).rejects.toThrow(/closed during setup.*1008/);
 			expect(backend.getStatus()).toBe('failed');
+		});
+
+		it('rejects without onClosed when the connection fails with an error and then a close', async () => {
+			const backend = new GeminiBackend('test-tag', { id: 'participant-1' });
+			const onClosed = vi.fn();
+			backend.onClosed = onClosed;
+			const p = backend.connect({});
+			const rejected = expect(p).rejects.toThrow(/WebSocket error/);
+			const ws = mockWsManager.mockWs;
+			ws.simulateError('');
+			ws.simulateClose(1006, '', false);
+			await rejected;
+			await flush();
+			expect(onClosed).not.toHaveBeenCalled();
+			expect(backend.getStatus()).toBe('failed');
+			expect(errorTypes()).toEqual(['websocket_error']);
 		});
 
 		it('rejects on an API error frame during setup', async () => {
@@ -303,6 +317,33 @@ describe('GeminiBackend', () => {
 			expect(onFinal).not.toHaveBeenCalled();
 		});
 
+		it('sends the last interim as the final when the final is empty', async () => {
+			const { ws, onInterim, onFinal } = await connected();
+			ws.simulateMessage(interim('hello there'));
+			ws.simulateMessage(final(''));
+			await flush();
+			expect(onFinal).toHaveBeenCalledTimes(1);
+			expect(onFinal.mock.calls[0][0].transcript[0].text).toBe('hello there');
+			expect(onFinal.mock.calls[0][0].message_id).toBe(onInterim.mock.calls[0][0].message_id);
+			expect(errorTypes()).toEqual(['final_missing']);
+		});
+
+		it('logs the error name of a failing callback at error level, and its message only at debug', async () => {
+			const { backend, ws } = await connected();
+			backend.onCompleteTranscription = () => {
+				throw new TypeError('cannot use "secret words"');
+			};
+			ws.simulateMessage(final('secret words'));
+			await flush();
+			const errors = vi
+				.mocked(logger.error)
+				.mock.calls.map((c) => String(c[0]))
+				.join('\n');
+			expect(errors).toContain('TypeError');
+			expect(errors).not.toContain('secret words');
+			expect(errorTypes()).toEqual(['handler_exception']);
+		});
+
 		it('does not log the text of a parse error for a frame that is not JSON', async () => {
 			const { ws } = await connected();
 			ws.simulateMessage('she said it was fine');
@@ -322,6 +363,17 @@ describe('GeminiBackend', () => {
 			ws.simulateClose(1011, 'internal');
 			expect(onClosed).toHaveBeenCalledTimes(1);
 			expect(backend.getStatus()).toBe('failed');
+			expect(errorTypes()).toEqual(['closed']);
+		});
+
+		it('sends the last interim as the final when the server closes the active connection', async () => {
+			const { ws, onFinal, onClosed } = await connected();
+			ws.simulateMessage(interim('half a sen'));
+			await flush();
+			ws.simulateClose(1011, 'internal');
+			expect(onFinal).toHaveBeenCalledTimes(1);
+			expect(onFinal.mock.calls[0][0].transcript[0].text).toBe('half a sen');
+			expect(onClosed).toHaveBeenCalledTimes(1);
 		});
 
 		it('close() closes the connection, does not report onClosed and is idempotent', async () => {
@@ -332,6 +384,7 @@ describe('GeminiBackend', () => {
 			expect(backend.getStatus()).toBe('closed');
 			expect(ws.readyState).toBe(3);
 			expect(onClosed).not.toHaveBeenCalled();
+			expect(vi.getTimerCount()).toBe(0);
 		});
 
 		it('reports an API error frame on the connection in use through onError', async () => {
@@ -505,7 +558,7 @@ describe('GeminiBackend', () => {
 			expect(mockWsManager.mockWs).not.toBe(first);
 		});
 
-		it('closes the replaced connection at its ACTIVITY_END, before the drain time', async () => {
+		it('closes the replaced connection at its last final, before the drain time', async () => {
 			const { ws: first, onFinal, onClosed } = await connected();
 			await vi.advanceTimersByTimeAsync(ROTATE);
 			const second = mockWsManager.mockWs;
@@ -514,7 +567,6 @@ describe('GeminiBackend', () => {
 			await flush();
 
 			first.simulateMessage(final('last words'));
-			first.simulateMessage(activity('ACTIVITY_END'));
 			await flush();
 			expect(onFinal).toHaveBeenCalledTimes(1);
 			expect(first.readyState).toBeGreaterThanOrEqual(2);
@@ -599,6 +651,101 @@ describe('GeminiBackend', () => {
 			first.simulateMessage(activity('ACTIVITY_END'));
 			await flush();
 			expect(mockWsManager.mockWs).not.toBe(second);
+		});
+
+		it('retries an urgent rotation whose replacement fails with an error and then a close', async () => {
+			config.gemini.rotateAfterMs = 0;
+			const { ws: first, onClosed } = await connected();
+			first.simulateMessage(goAway());
+			await flush();
+			const second = mockWsManager.mockWs;
+			expect(second).not.toBe(first);
+			second.simulateError('');
+			second.simulateClose(1006, '', false);
+			await flush();
+			expect(errorTypes()).toEqual(['websocket_error', 'rotation_failed']);
+
+			first.simulateMessage(activity('ACTIVITY_START'));
+			await vi.advanceTimersByTimeAsync(5_000);
+			const third = mockWsManager.mockWs;
+			expect(third).not.toBe(second); // urgent: the retry does not wait for a pause
+			await confirmSetup();
+			expect(rotations()).toBe(1);
+			expect(onClosed).not.toHaveBeenCalled();
+		});
+
+		it('does not try again at each pause while a retry waits for its delay', async () => {
+			const { ws: first } = await connected();
+			await vi.advanceTimersByTimeAsync(ROTATE);
+			const second = mockWsManager.mockWs;
+			second.simulateClose(1011, 'busy');
+			await flush();
+			for (let i = 0; i < 3; i++) {
+				first.simulateMessage(activity('ACTIVITY_START'));
+				first.simulateMessage(activity('ACTIVITY_END'));
+				await vi.advanceTimersByTimeAsync(1_000);
+			}
+			expect(mockWsManager.mockWs).toBe(second);
+			await vi.advanceTimersByTimeAsync(2_000);
+			expect(mockWsManager.mockWs).not.toBe(second);
+		});
+
+		it('keeps a replaced connection open for the finals of two utterances', async () => {
+			const { ws: first, onFinal } = await connected();
+			first.simulateMessage(activity('ACTIVITY_START'));
+			first.simulateMessage(interim('one'));
+			await vi.advanceTimersByTimeAsync(ROTATE);
+			first.simulateMessage(activity('ACTIVITY_END')); // the rotation starts; the final of "one" is not in yet
+			await flush();
+			const second = mockWsManager.mockWs;
+			expect(second).not.toBe(first);
+			first.simulateMessage(activity('ACTIVITY_START')); // speech again during the setup of the replacement
+			await confirmSetup();
+
+			first.simulateMessage(final('one'));
+			await flush();
+			expect(first.readyState).toBe(1);
+			first.simulateMessage(activity('ACTIVITY_END'));
+			first.simulateMessage(final('two'));
+			await flush();
+			expect(onFinal.mock.calls.map((c) => c[0].transcript[0].text)).toEqual(['one', 'two']);
+			expect(first.readyState).toBe(3);
+		});
+
+		it('sends the last interim of a replaced connection as the final at the drain timeout', async () => {
+			const { ws: first, onInterim, onFinal } = await connected();
+			first.simulateMessage(activity('ACTIVITY_START'));
+			first.simulateMessage(interim('never finished'));
+			await vi.advanceTimersByTimeAsync(ROTATE + 60_000);
+			await confirmSetup();
+			await vi.advanceTimersByTimeAsync(4_999);
+			expect(first.readyState).toBe(1);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(first.readyState).toBeGreaterThanOrEqual(2);
+			expect(onFinal).toHaveBeenCalledTimes(1);
+			expect(onFinal.mock.calls[0][0].transcript[0].text).toBe('never finished');
+			expect(onFinal.mock.calls[0][0].message_id).toBe(onInterim.mock.calls[0][0].message_id);
+			expect(errorTypes()).toContain('final_missing');
+		});
+
+		it('sends the last interim as the final when the server closes a replaced connection first', async () => {
+			const { ws: first, onFinal, onClosed } = await connected();
+			first.simulateMessage(activity('ACTIVITY_START'));
+			first.simulateMessage(interim('cut off'));
+			await vi.advanceTimersByTimeAsync(ROTATE + 60_000);
+			await confirmSetup();
+			first.simulateClose(1000, '');
+			expect(onFinal.mock.calls.map((c) => c[0].transcript[0].text)).toEqual(['cut off']);
+			expect(onClosed).not.toHaveBeenCalled();
+		});
+
+		it('counts each rotation', async () => {
+			await connected();
+			await vi.advanceTimersByTimeAsync(ROTATE);
+			await confirmSetup();
+			await vi.advanceTimersByTimeAsync(ROTATE);
+			await confirmSetup();
+			expect(rotations()).toBe(2);
 		});
 	});
 });
