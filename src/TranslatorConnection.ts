@@ -118,12 +118,17 @@ const SESSION_USABLE_AUDIO_SAMPLES = 24000 * 2;
 // endpoints a phrase at about 400 ms of silence; 1 s flushed both providers). A shorter stall gets no more
 // silence than it lasted, and one under INPUT_STALL_MS none.
 //
-// INPUT_STALL_MS is half a second for two reasons. Frames that are held up and then arrive (a network stall,
-// a blocked event loop) come after whatever silence was appended meanwhile, which puts a pause that never
-// existed into the middle of a word, so the threshold has to be above the delays that happen. And a source
-// sending Opus DTX sends a frame about every 400 ms while it is silent: above that interval those frames
-// keep the stall from starting, so an unmuted, silent DTX source is not sent a stream of silence the provider
-// charges for and nobody is billed for.
+// Frames stop for more than a mute. The bridge discards digital silence (audio level 127) after the first few
+// such packets and renumbers the stream past them, so a muted sender, a sender in DTX whose frames carry that
+// level, and a source the bridge's loudest-speaker filter rejects all simply go quiet here. Each such stop
+// longer than INPUT_STALL_MS is filled, and the provider takes the silence as input audio.
+//
+// INPUT_STALL_MS is half a second because frames that are held up and then arrive (a network stall, a blocked
+// event loop) come after whatever silence was appended meanwhile, which puts a pause that never existed into
+// the middle of a word: the threshold has to be above the delays that happen. It is also above the 400 ms at
+// which a sender in Opus DTX sends a frame while silent, so if such frames do reach the proxy they keep the
+// stall from starting. Whether they do has not been observed (DTX is off by default in jitsi-meet); if the
+// bridge drops them, a DTX speaker's every pause over the threshold is one fill, like a mute.
 const INPUT_STALL_MS = 500;
 const INPUT_STALL_FILL_INTERVAL_MS = 100;
 const INPUT_STALL_FILL_MAX_MS = 1000;

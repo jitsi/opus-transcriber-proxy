@@ -247,7 +247,8 @@ describe('TranslatorConnection input stall fill', () => {
 		expect(silenceMs(ws)).toBe(1000);
 	});
 
-	it('leaves a source that sends a frame every 400 ms (Opus DTX) alone', async () => {
+	it('does not fill between frames that keep coming less than the threshold apart', async () => {
+		// One frame per 400 ms is what a sender in Opus DTX sends while silent, if those frames get here.
 		const reports: number[] = [];
 		const { conn, ws } = await open({ onUsageReport: (seconds: number) => reports.push(seconds) });
 		for (let i = 0; i < 10; i++) {
