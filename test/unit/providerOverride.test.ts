@@ -193,7 +193,7 @@ describe('the slots', () => {
 	it('exclude the providers that cannot be an override target', () => {
 		// openai_custom needs the caller's URL and key; dummy and stub produce nothing real.
 		expect(TRANSCRIBE_PROVIDER_SLOT.providers).toEqual(['openai', 'deepgram', 'gemini', 'xai']);
-		expect(TRANSLATE_PROVIDER_SLOT.providers).toEqual(['openai', 'xai']);
+		expect(TRANSLATE_PROVIDER_SLOT.providers).toEqual(['openai', 'xai', 'gemini']);
 		expect(TEXT_TRANSLATION_PROVIDER_SLOT.providers).toEqual(['openai', 'xai', 'gemini', 'google']);
 	});
 
@@ -224,6 +224,7 @@ describe('the slots', () => {
 		it.each([
 			['openai', 'OPENAI_TRANSLATION_API_KEY', 'OPENAI_API_KEY'],
 			['xai', 'XAI_TRANSLATION_API_KEY', 'XAI_API_KEY'],
+			['gemini', 'GEMINI_TRANSLATION_API_KEY', 'GEMINI_API_KEY'],
 		] as const)('%s', (provider, dedicated, fallback) => {
 			expect(TRANSLATE_PROVIDER_SLOT.isConfigured({ [dedicated]: 'k' }, provider)).toBe(true);
 			expect(TRANSLATE_PROVIDER_SLOT.isConfigured({ [fallback]: 'k' }, provider)).toBe(true);

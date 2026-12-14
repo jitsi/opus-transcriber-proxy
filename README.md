@@ -133,35 +133,41 @@ Set environment variables or use a `.env` file:
 
 ### Translation (`/translate`)
 
-Speech-to-speech translation, through one of two providers that speak the same realtime
-"session" protocol: OpenAI's realtime translations endpoint (`gpt-realtime-translate`, the default)
-or xAI's (`grok-realtime-translation-fast`). The deployment picks a default with
-`TRANSLATION_PROVIDER`; a connection can pick the other with the `provider` URL parameter
+Speech-to-speech translation, through one of three providers: OpenAI's realtime translations
+endpoint (`gpt-realtime-translate`, the default), xAI's (`grok-realtime-translation-fast`), or
+Google's `gemini-4-live-translate` on the Gemini Live API. The deployment picks a default with
+`TRANSLATION_PROVIDER`; a connection can pick another with the `provider` URL parameter
 (`/translate?provider=xai`). A provider is available when its key is set; an upgrade that names an
 unavailable one is refused. Differences that show: OpenAI accepts 13 target languages
 (en, es, pt, fr, ja, ru, zh, de, ko, hi, id, vi, it) and emits a transcript final only at the end of
 a talk; xAI accepts any BCP-47 tag, emits a final per source phrase (about 1.5 s after the phrase
 ends, usually before its audio), bills wall-clock session time idle included, and drops a session
 after ~5 min without audio, so the proxy closes an idle xAI direction itself (`TRANSLATION_IDLE_CLOSE_MS`)
-and reopens it on the participant's next frame.
+and reopens it on the participant's next frame. Gemini accepts 78 target languages, copies the
+speaker's voice by default, streams continuous audio like OpenAI, and caps a session at 60 minutes
+(the proxy closes the session at a pause before the cap and reopens it on the next frame).
 
-See [TRANSLATION_BACKENDS.md](TRANSLATION_BACKENDS.md) for the two speech-to-speech providers, their measured behaviour and how to add one.
+See [TRANSLATION_BACKENDS.md](TRANSLATION_BACKENDS.md) for the three speech-to-speech providers, their measured behaviour and how to add one.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `ENABLE_TRANSLATE` | `true` | Enable the `/translate` endpoint (disabled → its WebSocket upgrade is rejected with 404) |
 | `TRANSLATE_TRANSCRIPTS` | `true` | Emit target-language transcripts (`false` → translated audio only) |
-| `TRANSLATION_PROVIDER` | `openai` | Speech-to-speech provider for connections that name none: `openai` or `xai` |
+| `TRANSLATION_PROVIDER` | `openai` | Speech-to-speech provider for connections that name none: `openai`, `xai` or `gemini` |
 | `OPENAI_TRANSLATION_MODEL` | `gpt-realtime-translate` | OpenAI speech-to-speech translation model |
 | `OPENAI_TRANSLATION_API_KEY` | (falls back to `OPENAI_API_KEY`) | Separate API key for OpenAI translation |
 | `XAI_TRANSLATION_API_KEY` | (falls back to `XAI_API_KEY`) | API key for xAI translation; the team must have the realtime-translation entitlement (403 "not enabled for this team" otherwise). Unset → `xai` is unavailable |
 | `XAI_TRANSLATION_URL` | `wss://api.x.ai/v1/realtime/translations` | xAI realtime translations endpoint |
 | `XAI_TRANSLATION_VOICE` | (unset, xAI's default `Ara`) | xAI TTS voice id for the translated speech |
 | `XAI_TRANSLATION_VOICES` | (unset) | Comma-separated xAI voice ids to spread speakers over; each source gets the voice its id hashes to, so it is the same across every connection. A voice xAI refuses is learned from its error and skipped from then on. Set, `XAI_TRANSLATION_VOICE` applies only once every voice of the list has been refused |
-| `TRANSLATION_IDLE_CLOSE_MS` | (unset: never for OpenAI, `120000` for xAI) | Close a direction with no media for this long and reopen it on the next frame; `0` disables. The reopen costs the connect and the xAI session handshake (about half a second measured) before the buffered first frames flush, so speech right after a pause longer than this arrives late, not lost; a lower value trades more of those delays for less idle billing |
+| `GEMINI_TRANSLATION_API_KEY` | (falls back to `GEMINI_API_KEY`) | API key (AI Studio) for Gemini translation. Unset → `gemini` is unavailable |
+| `GEMINI_TRANSLATION_MODEL` | `gemini-4-live-translate` | Gemini live speech-to-speech translation model |
+| `GEMINI_TRANSLATION_VOICE` | (unset: copy the speaker's voice) | Gemini prebuilt voice name (for example `Kore`) for every translated direction |
+| `GEMINI_TRANSLATION_ECHO_TARGET_LANGUAGE` | `false` | `true`: Gemini speaks speech that is already in the target language again. `false`: it stays silent for such speech |
+| `TRANSLATION_IDLE_CLOSE_MS` | (unset: never for OpenAI, `120000` for xAI, `100000` for Gemini) | Close a direction with no media for this long and reopen it on the next frame; `0` disables. The reopen costs the connect and the provider handshake (about 0.5 s measured on xAI, 0.3 s on Gemini) before the buffered first frames flush, so speech right after a pause longer than this arrives late, not lost; a lower value trades more of those delays for less idle billing |
 | `TRANSLATION_USAGE_URL` | (unset) | Endpoint that receives translated-audio duration usage reports; unset → usage reporting is a no-op |
 | `TRANSLATION_USAGE_REPORT_INTERVAL_MS` | `15000` | Interval between incremental usage reports for an open translation direction; `<= 0` reports only the final delta at close |
-| `TRANSLATION_PACE_LEAD_MS` | unset: by the stream | How far ahead of real time (ms) translated audio may be released to the bridge. A provider may deliver a phrase in a burst far faster than real time (xAI); a burst longer than a client's jitter buffer (about 4 s) is flushed by the client and only partly heard, so frames beyond the lead are released one per 20 ms instead. Unset, audio up to 1000 ms ahead of real time is forwarded as it arrives (OpenAI), and a stream that runs further ahead is paced at 200 until it has stayed within 1000 ms of real time for 30 s. A value set here is a fixed lead for every stream. `0` disables pacing; a value from 1 to 19 is raised to 20 |
+| `TRANSLATION_PACE_LEAD_MS` | unset: by the stream | How far ahead of real time (ms) translated audio may be released to the bridge. A provider may deliver a phrase in a burst far faster than real time (xAI; OpenAI and Gemini stream at about real time); a burst longer than a client's jitter buffer (about 4 s) is flushed by the client and only partly heard, so frames beyond the lead are released one per 20 ms instead. Unset, audio up to 1000 ms ahead of real time is forwarded as it arrives (OpenAI and Gemini), and a stream that runs further ahead is paced at 200 until it has stayed within 1000 ms of real time for 30 s. A value set here is a fixed lead for every stream. `0` disables pacing; a value from 1 to 19 is raised to 20 |
 | `TRANSLATION_TALK_SILENCE_TIMEOUT_MS` | `350` | Silence (ms past projected media playout) before a translated "talk" ends and a `sending=false` notification is emitted to clients. Must exceed the 100 ms RtpTimestamper gap threshold; `<= 0` disables end-of-talk detection — unsafe on the translations endpoint (which sends no boundary event), where a talk would then never end until the connection closes |
 | `SOURCE_IMAGE_TAG` | (unset) | Docker image tag the WASM Opus codec was sourced from. Set by the translate-Worker deploy (the only path that sets it in practice, since the codec is versioned independently of the worker code); the container leaves it unset because code and codec ship in one image. Whenever present in the environment it is surfaced as `sourceImageTag` in the `info` message so a code/WASM mismatch is visible against `gitHash`; not used at runtime |
 

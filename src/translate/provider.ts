@@ -16,10 +16,15 @@
 
 // The speech-to-speech translation providers behind /translate. Worker-safe (no Node imports).
 //
-// Both providers speak the same "session.*" realtime protocol: the client sends `session.update`,
+// What differs between providers is captured in a TranslationProviderSpec so TranslatorConnection carries
+// one code path. The spec owns the wire protocol: the configuration message, the audio message, and the
+// parsing of server messages into provider-neutral events (TranslationProviderEvent). TranslatorConnection
+// acts only on those events.
+//
+// OpenAI and xAI speak the same "session.*" realtime protocol: the client sends `session.update`,
 // `session.input_audio_buffer.append` (base64 PCM16 mono 24 kHz) and `session.close`; the server
 // streams `session.output_audio.delta` (base64 PCM16 24 kHz) and `session.output_transcript.delta`.
-// What differs is captured in a TranslationProviderSpec so TranslatorConnection carries one code path:
+// Gemini (gemini-4-live-translate) speaks the Gemini Live API protocol (./geminiProvider.ts).
 //
 // - OpenAI (/v1/realtime/translations, gpt-realtime-translate): the session is configured on socket
 //   open and audio flows at once; the only session field accepted is the target language; there is no
@@ -33,6 +38,11 @@
 //   server after ~5 min without client frames and billed on wall-clock time, idle included, so an
 //   idle direction is closed proactively (`defaultIdleCloseMs`) and reopened on the next frame; the
 //   output audio is one burst per phrase, far ahead of real time.
+// - Gemini (Live API BidiGenerateContent, gemini-4-live-translate): the client sends `setup` on open and
+//   audio may flow after `setupComplete`; output audio is continuous at about real time; transcript
+//   fragments come with no final; a refused setup is a close frame (1007, 1008), not a message; the key
+//   goes in the `x-goog-api-key` header in both runtimes; a `goAway` before the 60-minute cap makes the
+//   connection close at the next pause (no translated speech, the source quiet).
 //
 // How a provider delivers its output audio is deliberately not in the spec: the connection paces and
 // stamps it by what the stream does (see `TranslationRuntimeConfig.paceLeadMs`), so a new provider needs
@@ -41,10 +51,22 @@
 import type { TranslationRuntimeConfig } from './runtime';
 import { isValidTargetLanguage } from '../textTranslate/TextTranslator';
 import { isVoiceRefused } from './voices';
+import {
+	GEMINI_DEFAULT_IDLE_CLOSE_MS,
+	GEMINI_DEFAULT_TRANSLATION_MODEL,
+	GEMINI_TARGET_LANGUAGES,
+	GEMINI_TRANSLATION_ENDPOINT,
+	buildGeminiAudioMessage,
+	buildGeminiSetup,
+	geminiCloseFailure,
+	geminiInactivityClose,
+	geminiTargetLanguage,
+	parseGeminiMessage,
+} from './geminiProvider';
 
-export type TranslationProviderId = 'openai' | 'xai';
+export type TranslationProviderId = 'openai' | 'xai' | 'gemini';
 
-export const TRANSLATION_PROVIDERS: readonly TranslationProviderId[] = ['openai', 'xai'];
+export const TRANSLATION_PROVIDERS: readonly TranslationProviderId[] = ['openai', 'xai', 'gemini'];
 
 export function isTranslationProviderId(value: unknown): value is TranslationProviderId {
 	return typeof value === 'string' && (TRANSLATION_PROVIDERS as readonly string[]).includes(value);
@@ -63,6 +85,31 @@ export const XAI_TRANSLATIONS_ENDPOINT = 'wss://api.x.ai/v1/realtime/translation
  */
 export const XAI_DEFAULT_IDLE_CLOSE_MS = 120_000;
 
+/**
+ * A server message of any provider, in the terms TranslatorConnection acts on. A provider's
+ * `parseMessage` turns one parsed JSON message into zero or more of these.
+ */
+export type TranslationProviderEvent =
+	/** Send the session configuration now (xAI's `session.created`). `detail` is for the debug log. */
+	| { kind: 'configure'; detail?: string }
+	/** The session accepts audio (xAI's `session.updated`, Gemini's `setupComplete`). */
+	| { kind: 'ready'; detail?: string }
+	/** Translated audio: base64 PCM16 mono 24 kHz. */
+	| { kind: 'audio'; pcm: string }
+	/** An append-only fragment of the translated transcript. */
+	| { kind: 'transcriptDelta'; text: string }
+	/** A segment's whole translated transcript (xAI, with `serverTranscriptFinals`). */
+	| { kind: 'transcriptFinal'; text: string; segment?: string }
+	/** The server will end the session in `timeLeftMs` (Gemini's `goAway`); `timeLeftRaw` as sent, for the log. */
+	| { kind: 'goAway'; timeLeftMs?: number; timeLeftRaw?: string }
+	/**
+	 * The provider reported a failure, and the direction closes. `frame` is for `describeErrorFrame`, `message` its
+	 * error text; `errorType` names it in the `<provider>_api_error` metric (default `api_error`).
+	 */
+	| { kind: 'error'; frame: unknown; message: string; errorType?: string }
+	/** Anything else; logged at debug with `label`. */
+	| { kind: 'other'; label: string };
+
 export interface TranslationProviderSpec {
 	readonly id: TranslationProviderId;
 	/** Display name for log lines. */
@@ -72,27 +119,91 @@ export interface TranslationProviderSpec {
 	readonly apiKey: string;
 	/** Subprotocols to request, excluding the auth subprotocol the Node runtime adds. */
 	readonly protocols: readonly string[];
-	/** Prefix of the `<prefix><api key>` auth subprotocol used where headers cannot be set (Node). */
-	readonly authSubprotocolPrefix: string;
 	/**
-	 * `open`: send `session.update` on socket open and stream audio at once (OpenAI).
-	 * `session`: wait for the server's `session.created` before `session.update`, and for
-	 * `session.updated` before streaming audio (xAI).
+	 * How the key is sent. `bearer`: as a bearer token, in the `Authorization` header (Worker) or in the
+	 * `<subprotocolPrefix><api key>` subprotocol (Node) (OpenAI, xAI). `header`: in this header, in both
+	 * runtimes (Gemini).
 	 */
-	readonly handshake: 'open' | 'session';
-	/** Whether `session.output_transcript.updated` carries a segment's final transcript. */
+	readonly auth: { readonly kind: 'bearer'; readonly subprotocolPrefix: string } | { readonly kind: 'header'; readonly header: string };
+	/**
+	 * `open`: send the configuration on socket open and stream audio at once (OpenAI).
+	 * `session`: send the configuration on a `configure` event (`session.created`), and stream audio
+	 * after a `ready` event (`session.updated`) (xAI).
+	 * `setup`: send the configuration on socket open, and stream audio after a `ready` event
+	 * (`setupComplete`) (Gemini).
+	 */
+	readonly handshake: 'open' | 'session' | 'setup';
+	/** Whether the provider sends a segment's final transcript (`transcriptFinal` events). */
 	readonly serverTranscriptFinals: boolean;
 	/** Idle-close default when `TranslationRuntimeConfig.idleCloseMs` is unset; 0 disables. */
 	readonly defaultIdleCloseMs: number;
 	/** Whether the session takes a TTS voice, so per-source voices (./voices.ts) apply. */
 	readonly takesVoice: boolean;
 	/**
-	 * The `session.update` message for a target language. `voice` is the TTS voice this direction
-	 * should speak in (see ./voices.ts); undefined → the configured voice, unless the provider has
-	 * refused it, else no voice and the provider's default. Ignored by a provider whose session
-	 * takes no voice (OpenAI).
+	 * The session configuration message for a target language: `session.update` (OpenAI, xAI) or
+	 * `setup` (Gemini). `voice` is the TTS voice this direction should speak in (see ./voices.ts);
+	 * undefined → the configured voice, unless the provider has refused it, else no voice and the
+	 * provider's default. Ignored by a provider whose session takes no per-source voice.
 	 */
-	buildSessionUpdate(targetLanguage: string, voice?: string): Record<string, unknown>;
+	buildConfigureMessage(targetLanguage: string, voice?: string): Record<string, unknown>;
+	/** The message that appends one chunk of input audio (base64 PCM16 mono 24 kHz). */
+	buildAudioMessage(pcmBase64: string): Record<string, unknown>;
+	/** The events of one parsed server message. */
+	parseMessage(message: unknown): TranslationProviderEvent[];
+	/**
+	 * The failure a provider close reports, or undefined for a close that is not one (it is then
+	 * `remote` or `rejected`). Gemini reports a refused setup only as a close frame.
+	 */
+	closeFailure(code: number | undefined, reason: string | undefined): string | undefined;
+	/**
+	 * Whether a close is the provider's documented inactivity close: a drop, not a failure, logged at info and
+	 * not counted as an unexpected close (Gemini's 1008 "client inactivity"; never for OpenAI and xAI).
+	 */
+	inactivityClose(code: number | undefined, reason: string | undefined): boolean;
+}
+
+function sessionAudioMessage(pcmBase64: string): Record<string, unknown> {
+	// The translation endpoints of OpenAI and xAI take only the "session."-prefixed client message types:
+	// session.update, session.input_audio_buffer.append and session.close. VAD and response triggering are
+	// handled server-side automatically.
+	return { type: 'session.input_audio_buffer.append', audio: pcmBase64 };
+}
+
+/** The events of one server message of the "session.*" protocol (OpenAI and xAI). */
+function parseSessionMessage(message: unknown, serverTranscriptFinals: boolean): TranslationProviderEvent[] {
+	// JSON.parse can succeed and still yield null or a non-object (data was null, or the literal "null");
+	// such a message is ignored.
+	if (message === null || typeof message !== 'object' || typeof (message as { type?: unknown }).type !== 'string') {
+		return [{ kind: 'other', label: 'non-object/typeless message' }];
+	}
+	const m = message as Record<string, any>;
+	switch (m.type) {
+		case 'session.created':
+			return [{ kind: 'configure', detail: JSON.stringify(m.session ?? {}) }];
+		case 'session.updated':
+			return [{ kind: 'ready', detail: JSON.stringify(m.session ?? {}) }];
+		case 'session.output_audio.delta':
+			return typeof m.delta === 'string' && m.delta ? [{ kind: 'audio', pcm: m.delta }] : [];
+		case 'session.output_transcript.delta':
+			return typeof m.delta === 'string' && m.delta ? [{ kind: 'transcriptDelta', text: m.delta }] : [];
+		case 'session.output_transcript.updated':
+			// A per-segment final (xAI). On a provider without server finals it falls through to the generic
+			// debug line, so an endpoint that starts sending it is visible when debugging.
+			if (serverTranscriptFinals) {
+				return [
+					{
+						kind: 'transcriptFinal',
+						text: typeof m.text === 'string' ? m.text : '',
+						...(typeof m.segment_id === 'string' ? { segment: m.segment_id } : {}),
+					},
+				];
+			}
+			return [{ kind: 'other', label: m.type }];
+		case 'error':
+			return [{ kind: 'error', frame: m, message: String(m.error?.message ?? '') }];
+		default:
+			return [{ kind: 'other', label: m.type }];
+	}
 }
 
 // Supported target languages for the gpt-realtime-translate endpoint.
@@ -155,14 +266,39 @@ function normalizeXAITargetLanguage(input: string): string {
 	throw new Error(`Unsupported target language "${input}": expected a BCP-47 language tag such as "es" or "zh-CN"`);
 }
 
+// Gemini takes a fixed list of 79 codes (./geminiProvider.ts). A code outside it is refused at connect,
+// so the direction is never opened: the server would accept the setup and then close with 1007, a reopen
+// loop (paced, but each try a session start).
+function normalizeGeminiTargetLanguage(input: string): string {
+	const mapped = languageNameToIso(input.trim().toLowerCase());
+	const code = geminiTargetLanguage(mapped ?? input);
+	if (code) return code;
+	throw new Error(`Unsupported target language "${input}": not one of the ${GEMINI_TARGET_LANGUAGES.length} Gemini codes`);
+}
+
 /**
- * Normalise a target language to what a provider accepts (lowercase code; English language names
- * like "spanish" are mapped). Throws with a user-facing message when unsupported. Used for the
+ * Normalise a target language to the code a provider takes: lowercase for OpenAI; for xAI the primary
+ * subtag lowercased and the rest as given; for Gemini the listed code (`zh-Hans`). English language names
+ * like "spanish" are mapped. Throws with a user-facing message when unsupported. Used for the
  * `?lang=` dev path (server.ts, worker/handleTranslate.ts) and, re-exported from
  * TranslatorConnection, by the proxy for the bridge's `sources` requests.
  */
 export function normalizeTargetLanguage(input: string, provider: TranslationProviderId = 'openai'): string {
-	return provider === 'xai' ? normalizeXAITargetLanguage(input) : normalizeOpenAITargetLanguage(input);
+	switch (provider) {
+		case 'xai':
+			return normalizeXAITargetLanguage(input);
+		case 'gemini':
+			return normalizeGeminiTargetLanguage(input);
+		case 'openai':
+			return normalizeOpenAITargetLanguage(input);
+		default:
+			return unknownProvider(provider);
+	}
+}
+
+/** Fails the type check when a provider id is added and a switch over the ids does not handle it. */
+function unknownProvider(id: never): never {
+	throw new Error(`unknown translation provider: ${String(id)}`);
 }
 
 /** The provider the deployment defaults to when a connection names none. */
@@ -190,7 +326,16 @@ export function resolveConfiguredTranslationProvider(raw: string | undefined, wa
 
 /** Whether a provider has the credentials it needs in this deployment. */
 export function isTranslationProviderAvailable(id: TranslationProviderId, config: TranslationRuntimeConfig): boolean {
-	return id === 'xai' ? !!config.xaiApiKey : !!config.openaiApiKey;
+	switch (id) {
+		case 'xai':
+			return !!config.xaiApiKey;
+		case 'gemini':
+			return !!config.geminiApiKey;
+		case 'openai':
+			return !!config.openaiApiKey;
+		default:
+			return unknownProvider(id);
+	}
 }
 
 /**
@@ -218,8 +363,38 @@ export function resolveTranslationProvider(
 }
 
 export function getTranslationProvider(id: TranslationProviderId, config: TranslationRuntimeConfig): TranslationProviderSpec {
+	if (id === 'gemini') {
+		const model = config.geminiTranslationModel || GEMINI_DEFAULT_TRANSLATION_MODEL;
+		return {
+			id,
+			name: 'Gemini',
+			// The key goes in a header in both runtimes, so it is never part of a URL.
+			url: GEMINI_TRANSLATION_ENDPOINT,
+			apiKey: config.geminiApiKey ?? '',
+			protocols: [],
+			auth: { kind: 'header', header: 'x-goog-api-key' },
+			handshake: 'setup',
+			serverTranscriptFinals: false,
+			defaultIdleCloseMs: GEMINI_DEFAULT_IDLE_CLOSE_MS,
+			// The default copies the speaker's voice; a configured prebuilt voice applies to every direction.
+			takesVoice: false,
+			buildConfigureMessage: (targetLanguage) =>
+				buildGeminiSetup({
+					model,
+					targetLanguage,
+					voice: config.geminiVoice,
+					echoTargetLanguage: config.geminiEchoTargetLanguage,
+				}),
+			buildAudioMessage: buildGeminiAudioMessage,
+			parseMessage: parseGeminiMessage,
+			closeFailure: geminiCloseFailure,
+			inactivityClose: geminiInactivityClose,
+		};
+	}
 	if (id === 'xai') {
 		const configuredVoice = config.xaiVoice;
+		// Stated once: the spec flag and the parser must agree, or finals are dropped silently.
+		const serverTranscriptFinals = true;
 		return {
 			id,
 			name: 'xAI',
@@ -228,12 +403,12 @@ export function getTranslationProvider(id: TranslationProviderId, config: Transl
 			// With header auth xAI echoes no subprotocol, and a client that requested one then fails the
 			// handshake; with subprotocol auth it echoes the auth subprotocol. So request none here.
 			protocols: [],
-			authSubprotocolPrefix: 'xai-insecure-api-key.',
+			auth: { kind: 'bearer', subprotocolPrefix: 'xai-insecure-api-key.' },
 			handshake: 'session',
-			serverTranscriptFinals: true,
+			serverTranscriptFinals,
 			defaultIdleCloseMs: XAI_DEFAULT_IDLE_CLOSE_MS,
 			takesVoice: true,
-			buildSessionUpdate: (targetLanguage, voice) => {
+			buildConfigureMessage: (targetLanguage, voice) => {
 				// The direction's own voice, else the configured one unless xAI has refused it, else none.
 				const chosen = voice ?? (configuredVoice !== undefined && !isVoiceRefused(configuredVoice) ? configuredVoice : undefined);
 				return {
@@ -251,8 +426,14 @@ export function getTranslationProvider(id: TranslationProviderId, config: Transl
 					},
 				};
 			},
+			buildAudioMessage: sessionAudioMessage,
+			parseMessage: (message) => parseSessionMessage(message, serverTranscriptFinals),
+			closeFailure: () => undefined,
+			inactivityClose: () => false,
 		};
 	}
+	if (id !== 'openai') return unknownProvider(id);
+	const openaiServerTranscriptFinals = false;
 	return {
 		id: 'openai',
 		name: 'OpenAI',
@@ -261,18 +442,22 @@ export function getTranslationProvider(id: TranslationProviderId, config: Transl
 		url: `${OPENAI_TRANSLATIONS_ENDPOINT}?model=${encodeURIComponent(config.translationModel)}`,
 		apiKey: config.openaiApiKey,
 		protocols: ['realtime'],
-		authSubprotocolPrefix: 'openai-insecure-api-key.',
+		auth: { kind: 'bearer', subprotocolPrefix: 'openai-insecure-api-key.' },
 		handshake: 'open',
-		serverTranscriptFinals: false,
+		serverTranscriptFinals: openaiServerTranscriptFinals,
 		defaultIdleCloseMs: 0,
 		takesVoice: false,
 		// Canonical session schema per openai/openai-cookbook examples/voice_solutions/realtime_translation_guide/:
 		// the target language under audio.output.language as a 2-letter ISO code. The endpoint rejects
 		// session.instructions, session.type, session.output_modalities, voice, etc. — the model is
 		// purpose-built and intentionally unprompt-able to keep it translation-only.
-		buildSessionUpdate: (targetLanguage) => ({
+		buildConfigureMessage: (targetLanguage) => ({
 			type: 'session.update',
 			session: { audio: { output: { language: targetLanguage } } },
 		}),
+		buildAudioMessage: sessionAudioMessage,
+		parseMessage: (message) => parseSessionMessage(message, openaiServerTranscriptFinals),
+		closeFailure: () => undefined,
+		inactivityClose: () => false,
 	};
 }

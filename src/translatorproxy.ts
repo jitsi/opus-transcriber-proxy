@@ -62,7 +62,7 @@ const BENIGN_BRIDGE_ERROR_RE = /Network connection lost/;
 
 /**
  * Bridges a single export WebSocket (the bridge's dedicated translation socket)
- * to one or more provider translation sessions (OpenAI or xAI, see ./translate/provider.ts).
+ * to one or more provider translation sessions (OpenAI, xAI or Gemini, see ./translate/provider.ts).
  *
  * Driven by the JVB via the `sources` control event (PR jitsi/jitsi-videobridge#2419):
  *   {"event":"sources","exports":["523834112-a0"],"requests":["523834112-a0.en"]}
@@ -102,6 +102,8 @@ export class TranslatorProxy extends Emitter {
 	 * until the next `sources` event happens to arrive.
 	 */
 	private desired: Map<string, Map<string, string>> = new Map();
+	// Pairs of requests already warned about as mapping to one language (see handleSources), to warn once each.
+	private readonly warnedDuplicateRequests = new Set<string>();
 
 	/** `${source}.${language}` -> { notBefore, backoffMs } for directions whose connection failed. */
 	private reopenBackoff: Map<string, { notBefore: number; backoffMs: number }> = new Map();
@@ -318,6 +320,18 @@ export class TranslatorProxy extends Emitter {
 				byLanguage = new Map<string, string>();
 				desired.set(inputSourceName, byLanguage);
 			}
+			// Two requests that the provider maps to one language (Gemini: `pt` and `pt-BR`, `zh` and `zh-CN`) share
+			// one direction, whose output tag is one of them: the other output source gets nothing.
+			const previous = byLanguage.get(language);
+			if (previous !== undefined && previous !== request) {
+				const key = `${previous}\n${request}`;
+				if (!this.warnedDuplicateRequests.has(key)) {
+					this.warnedDuplicateRequests.add(key);
+					this.runtime.logger.warn(
+						`sources: requests "${previous}" and "${request}" map to the same language (${language}); only "${request}" is served`,
+					);
+				}
+			}
 			byLanguage.set(language, request);
 		}
 		this.desired = desired;
@@ -523,8 +537,12 @@ export class TranslatorProxy extends Emitter {
 				this.reopenBackoff.delete(`${inputSourceName}.${language}`);
 			}
 		};
-		conn.onTranscription = (transcript, targetLanguage, isInterim) => {
-			this.emit('transcription', { transcript, targetLanguage, tag: inputSourceName, isInterim });
+		// Transcripts carry the language as the bridge asked for it (the suffix of the request, as the audio tag
+		// does), not the provider's code: Gemini maps `zh` to `zh-Hans`, and jitsi-meet shows a translation
+		// only when its language equals the one it requested.
+		const requestedLanguage = outputTag.slice(outputTag.lastIndexOf('.') + 1);
+		conn.onTranscription = (transcript, _targetLanguage, isInterim) => {
+			this.emit('transcription', { transcript, targetLanguage: requestedLanguage, tag: inputSourceName, isInterim });
 		};
 		conn.onAudioFrame = (_tag, chunk, timestamp, payload, audioLevel, vad) => {
 			this.emit('audioFrame', {

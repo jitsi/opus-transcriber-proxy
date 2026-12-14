@@ -64,6 +64,11 @@ export interface OutboundWebSocketOptions {
 	 * (the default) or `xai-insecure-api-key.`.
 	 */
 	authSubprotocolPrefix?: string;
+	/**
+	 * An API key that is not a bearer token (Gemini): sent in the `header` header by both runtimes. Set,
+	 * the bearer forms are not used.
+	 */
+	apiKey?: { header: string; value: string };
 }
 
 /** Effective translation configuration, resolved by each runtime from its own environment. */
@@ -81,6 +86,17 @@ export interface TranslationRuntimeConfig {
 	xaiApiKey?: string;
 	/** Override of the xAI realtime translations URL (`XAI_TRANSLATION_URL`). */
 	xaiTranslationUrl?: string;
+	/** Gemini API key for gemini-4-live-translate (`GEMINI_TRANSLATION_API_KEY` ?? `GEMINI_API_KEY`). Unset → `gemini` unavailable. */
+	geminiApiKey?: string;
+	/** Gemini live translation model (`GEMINI_TRANSLATION_MODEL`); unset → `gemini-4-live-translate`. */
+	geminiTranslationModel?: string;
+	/** Gemini prebuilt voice name (`GEMINI_TRANSLATION_VOICE`); unset → the model copies the speaker's voice. */
+	geminiVoice?: string;
+	/**
+	 * Whether Gemini speaks speech that is already in the target language again
+	 * (`GEMINI_TRANSLATION_ECHO_TARGET_LANGUAGE`); unset or false → it stays silent for such speech.
+	 */
+	geminiEchoTargetLanguage?: boolean;
 	/** xAI TTS voice id (`XAI_TRANSLATION_VOICE`); unset → xAI's default voice. */
 	xaiVoice?: string;
 	/**
@@ -92,7 +108,9 @@ export interface TranslationRuntimeConfig {
 	/**
 	 * Close a direction that has received no media for this long (ms), to be reopened on the
 	 * participant's next frame (`TRANSLATION_IDLE_CLOSE_MS`). Unset → the provider's default (0 for
-	 * OpenAI, XAI_DEFAULT_IDLE_CLOSE_MS for xAI, which bills idle wall-clock time); 0 disables.
+	 * OpenAI, XAI_DEFAULT_IDLE_CLOSE_MS for xAI, which bills idle wall-clock time,
+	 * GEMINI_DEFAULT_IDLE_CLOSE_MS for Gemini, whose docs say it drops a session after 120 s without a
+	 * client message); 0 disables.
 	 */
 	idleCloseMs?: number;
 	/** Emit target-language transcripts (false → translated audio only). */

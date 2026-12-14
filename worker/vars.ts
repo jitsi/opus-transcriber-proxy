@@ -438,6 +438,11 @@ export const WORKER_VARS = {
 	XAI_TRANSLATION_URL: tunable(url('wss', 'x.ai')),
 	XAI_TRANSLATION_VOICE: tunable(str()),
 	XAI_TRANSLATION_VOICES: tunable(str()),
+	// Gemini (gemini-4-live-translate). The key falls back to GEMINI_API_KEY in both runtimes.
+	GEMINI_TRANSLATION_API_KEY: { container: IF_SET },
+	GEMINI_TRANSLATION_MODEL: tunable(str()),
+	GEMINI_TRANSLATION_VOICE: tunable(str()),
+	GEMINI_TRANSLATION_ECHO_TARGET_LANGUAGE: tunable(bool()),
 	TRANSLATE_TRANSCRIPTS: tunable(bool()),
 	// "0" (disable) is a non-empty string, so it is still forwarded.
 	// Above the 100 ms RTP gap threshold; <= 0 (a talk never ends) is unsafe for the realtime

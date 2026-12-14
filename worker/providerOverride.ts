@@ -62,6 +62,7 @@ export interface ProviderOverrideEnv {
 	XAI_API_KEY?: string;
 	OPENAI_TRANSLATION_API_KEY?: string;
 	XAI_TRANSLATION_API_KEY?: string;
+	GEMINI_TRANSLATION_API_KEY?: string;
 	TEXT_TRANSLATION_OPENAI_API_KEY?: string;
 	TEXT_TRANSLATION_XAI_API_KEY?: string;
 	TEXT_TRANSLATION_GEMINI_API_KEY?: string;
@@ -138,7 +139,7 @@ export const TRANSCRIBE_PROVIDER_SLOT: ProviderOverrideSlot<TranscribeProvider> 
 };
 
 /** The `/translate` speech-to-speech provider (src/translate/provider.ts), served by the Worker itself. */
-export const TRANSLATE_PROVIDERS = ['openai', 'xai'] as const;
+export const TRANSLATE_PROVIDERS = ['openai', 'xai', 'gemini'] as const;
 export type TranslateProvider = (typeof TRANSLATE_PROVIDERS)[number];
 
 export const TRANSLATE_PROVIDER_SLOT: ProviderOverrideSlot<TranslateProvider> = {
@@ -156,6 +157,8 @@ export const TRANSLATE_PROVIDER_SLOT: ProviderOverrideSlot<TranslateProvider> = 
 				return !!(env.OPENAI_TRANSLATION_API_KEY || env.OPENAI_API_KEY);
 			case 'xai':
 				return !!(env.XAI_TRANSLATION_API_KEY || env.XAI_API_KEY);
+			case 'gemini':
+				return !!(env.GEMINI_TRANSLATION_API_KEY || env.GEMINI_API_KEY);
 		}
 	},
 };

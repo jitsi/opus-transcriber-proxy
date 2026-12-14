@@ -25,11 +25,12 @@ import { markVoiceRefused, refusedVoiceOf } from './translate/voices';
 import type { IOpusDecoder } from './OpusDecoder/opusTypes';
 import type { IOpusEncoder } from './OpusEncoder/opusEncoderTypes';
 import type { IWebSocket, MetricBatcher, TranslationRuntime } from './translate/runtime';
-import { describeErrorFrame, describeParseFailure } from './errorFrame';
+import { boundErrorText, describeErrorFrame, describeParseFailure } from './errorFrame';
 import {
 	defaultTranslationProvider,
 	getTranslationProvider,
 	normalizeTargetLanguage,
+	type TranslationProviderEvent,
 	type TranslationProviderId,
 	type TranslationProviderSpec,
 } from './translate/provider';
@@ -54,10 +55,27 @@ const OVERFLOW_DROP_FRAMES = (3 * 1000) / FRAME_DURATION_MS;
 // buffer holds about 4 s and flushes past that, so a longer burst would be partly discarded by the client
 // anyway; the proxy drops the tail itself and says so.
 const FLUSH_AT_CLOSE_MAX_FRAMES = (3 * 1000) / FRAME_DURATION_MS;
-// A provider with a `session` handshake (xAI) must answer `session.created` and `session.updated`
-// within this long of the socket opening, or the direction is failed: audio buffers behind the
-// handshake, so a session that never becomes ready would otherwise hold the direction open, silent.
+// A provider with a `session` or `setup` handshake (xAI, Gemini) must report the session ready
+// (`session.updated`, `setupComplete`) within this long of the socket opening, or the direction is
+// failed: audio buffers behind the handshake, so a session that never becomes ready would otherwise
+// hold the direction open, silent.
 const HANDSHAKE_TIMEOUT_MS = 10_000;
+// The idle close is checked at least this often (see the idle timer in the constructor).
+const IDLE_CHECK_MAX_INTERVAL_MS = 5_000;
+// Provider close codes that are not worth a warning when no failure preceded them.
+const EXPECTED_CLOSE_CODES: ReadonlySet<number> = new Set([1000, 1001, 1005]);
+// After a `goAway` (Gemini, before its 60-minute session cap) the connection closes at the next pause:
+// no translated speech playing and no source speech for GO_AWAY_QUIET_MS. Gemini's first translated audio
+// comes about 2 s after the speech, so the quiet period is well above that lag: when it has passed with no
+// translated speech playing, the translation of the last source speech has started and finished, or the
+// session had nothing to say for it. At the latest it closes GO_AWAY_MARGIN_MS before the time the server
+// named, so the close is the proxy's own and the proxy reopens the direction on the next frame; a speaker
+// who never pauses for that long can lose the translation of the speech before that close. With no time
+// named, the server's documented ~50 s applies.
+const GO_AWAY_MARGIN_MS = 5_000;
+const GO_AWAY_DEFAULT_TIME_LEFT_MS = 50_000;
+const GO_AWAY_QUIET_MS = 5_000;
+const GO_AWAY_CHECK_INTERVAL_MS = 250;
 // ~10 s of 20 ms Opus frames queued while the WASM decoder initialises.
 const MAX_PENDING_OPUS_FRAMES = 500;
 // RTP ticks per emitted Opus frame (48000 Hz * 20 ms = 960). The talk-stop timestamp is one past the end of the run:
@@ -71,6 +89,20 @@ function safeToBase64(array: Uint8Array): string {
 
 function fromBase64(str: string): Uint8Array {
 	return base64ToBytes(str);
+}
+
+/**
+ * The text of a provider WebSocket message. OpenAI and xAI send text frames; Gemini sends its JSON in binary
+ * frames, which arrive as an ArrayBuffer (the Worker, and Node, whose runtime sets `binaryType`). Anything
+ * else goes to JSON.parse as its string form: null gives "null", which parses to null (ignored as a
+ * non-object message), and anything else ("[object Blob]") fails and is logged as a parse failure with the
+ * type of the frame.
+ */
+function frameText(data: unknown): string {
+	if (typeof data === 'string') return data;
+	if (data instanceof ArrayBuffer) return new TextDecoder().decode(data);
+	if (ArrayBuffer.isView(data)) return new TextDecoder().decode(data);
+	return String(data);
 }
 
 // Threshold for "this PCM chunk contains speech, not silence". Int16 PCM
@@ -104,18 +136,21 @@ export type TranslatorCloseReason = 'local' | 'remote' | 'rejected' | 'idle' | '
 
 /**
  * Audio (2 s at 24 kHz) after which the session counts as usable for the owner's reopen pacing
- * (`onSessionUsable`): past it a later failure starts from the base wait again.
+ * (`onSessionUsable`), once it has also sent translated speech back (a voice frame, not DTX silence): past
+ * it a later failure starts from the base wait again. Audio sent alone is not enough: a session can take
+ * audio and answer nothing (Gemini accepts a setup with a target language it does not support, and closes
+ * the session with 1007 only afterwards).
  */
 const SESSION_USABLE_AUDIO_SAMPLES = 24000 * 2;
 
-// Input stall fill. A muted participant's frames simply stop, and both providers work on the audio they are
+// Input stall fill. A muted participant's frames simply stop, and OpenAI and xAI work on the audio they are
 // given, not on wall-clock time: with nothing appended they never hear the pause that ends the phrase, so the
 // translation of the last words stays inside the provider until the speaker unmutes and is heard then, ahead
-// of the new speech. Measured on both providers with a 12 s stall mid-speech: the held phrase came out only
+// of the new speech. Measured on OpenAI and xAI (not on Gemini) with a 12 s stall mid-speech: the held phrase came out only
 // after frames resumed, and within about a second of the stall once silence followed it (figures in
 // docs/claude/translate.md). So when no frame has arrived for INPUT_STALL_MS the connection appends the
 // silence that real time has put there, in step with the clock, up to INPUT_STALL_FILL_MAX_MS per stall (xAI
-// endpoints a phrase at about 400 ms of silence; 1 s flushed both providers). A shorter stall gets no more
+// endpoints a phrase at about 400 ms of silence; 1 s flushed both). A shorter stall gets no more
 // silence than it lasted, and one under INPUT_STALL_MS none.
 //
 // Frames stop for more than a mute. The bridge discards digital silence (audio level 127) after the first few
@@ -195,8 +230,16 @@ export class TranslatorConnection {
 	private opusDecoder?: IOpusDecoder<24000>;
 	private opusEncoder?: IOpusEncoder;
 	private providerWebSocket?: IWebSocket;
-	// Fails the direction if a `session` handshake does not complete (see HANDSHAKE_TIMEOUT_MS).
+	// Fails the direction if a `session` or `setup` handshake does not complete (see HANDSHAKE_TIMEOUT_MS).
 	private handshakeTimer?: ReturnType<typeof setTimeout>;
+	// After a `goAway`: close at the next pause (closeIfPaused, checked every GO_AWAY_CHECK_INTERVAL_MS and at
+	// the end of each talk), or when goAwayTimer fires. lastSourceSpeechAt is tracked only after the goAway.
+	private closeAtNextPause = false;
+	private goAwayTimer?: ReturnType<typeof setTimeout>;
+	private goAwayCheckTimer?: ReturnType<typeof setInterval>;
+	private lastSourceSpeechAt = 0;
+	// The provider has sent translated speech (a voice frame): one condition of onSessionUsable.
+	private receivedTranslatedAudio = false;
 	// Idle close (see TranslationRuntimeConfig.idleCloseMs): the period, the periodic check, and when
 	// media last arrived (creation time until the first frame, so a direction that never gets audio
 	// is closed too).
@@ -243,7 +286,7 @@ export class TranslatorConnection {
 
 	private readonly rtpTimestamper: RtpTimestamper;
 	// Releases the encoded voice frames to the bridge at real time plus a lead instead of as the provider
-	// delivers them. A provider may stream far faster than real time — xAI hands over each translated phrase, up to
+	// delivers them. A provider may stream far faster than real time (Gemini streams at about real time) — xAI hands over each translated phrase, up to
 	// several seconds of audio, in one burst of a few hundred milliseconds — and a burst longer than a WebRTC
 	// client's jitter buffer (NetEQ: 200 packets, 4 s, by default) makes the client flush and lose part of the
 	// phrase, while the transcript arrives complete. Undefined when pacing is disabled (`paceLeadMs` 0).
@@ -286,8 +329,8 @@ export class TranslatorConnection {
 	onError?: (tag: string, error: any) => void = undefined;
 	onClosed?: (tag: string, reason: TranslatorCloseReason) => void = undefined;
 	/**
-	 * Fired once, when the session has taken `SESSION_USABLE_AUDIO_SAMPLES` of audio and so is evidently
-	 * working. The owner clears the direction's reopen backoff on it, so an isolated failure hours later
+	 * Fired once, when the session has taken `SESSION_USABLE_AUDIO_SAMPLES` of audio and has sent translated
+	 * speech back, and so is evidently working. The owner clears the direction's reopen backoff on it, so an isolated failure hours later
 	 * starts from the base wait again instead of a doubled one.
 	 */
 	onSessionUsable?: (tag: string) => void = undefined;
@@ -316,12 +359,13 @@ export class TranslatorConnection {
 	private lastFrameTimestamp = 0;
 	private talkStartTimestamp = 0;
 	private talkBytes = 0;
-	// Accumulated transcript for the current run. Both providers stream session.output_transcript.delta events
+	// Accumulated transcript for the current run. Every provider streams transcript deltas (transcriptDelta events)
 	// that are INCREMENTAL FRAGMENTS (append-only, e.g. " sin", "color", "periód", "ica") — NOT a cumulative
 	// hypothesis. OpenAI sends no transcript-done event, so the fragments are concatenated here and the whole run
 	// is emitted as the final at the talk-stop boundary (finalizePendingTranscript), then reset. xAI sends a
 	// per-segment `session.output_transcript.updated` final (provider.serverTranscriptFinals), which is emitted
-	// as the final at once and resets the buffer. Empty when nothing is pending. See handleProviderMessage.
+	// as the final at once and resets the buffer. Gemini behaves as OpenAI. Empty when nothing is pending.
+	// See handleProviderEvent.
 	private transcriptBuffer = '';
 	// Debounce timer that ends the talk once BOTH output audio and (when enabled) the transcript have gone quiet
 	// for talkSilenceTimeoutMs; re-armed on each audio frame and each transcript delta. talkDeadline is its absolute
@@ -412,8 +456,13 @@ export class TranslatorConnection {
 		this.metricBatcher = runtime.createMetricBatcher();
 
 		if (this.idleCloseMs > 0) {
-			// Check a few times per period rather than re-arming a timer on every 20 ms frame.
-			this.idleTimer = setInterval(() => this.checkIdle(), Math.max(1000, Math.floor(this.idleCloseMs / 4)));
+			// Check a few times per period rather than re-arming a timer on every 20 ms frame, and at least every
+			// IDLE_CHECK_MAX_INTERVAL_MS, so the close comes at most that long after idleCloseMs (Gemini's default
+			// must come before the server's 120 s).
+			this.idleTimer = setInterval(
+				() => this.checkIdle(),
+				Math.min(IDLE_CHECK_MAX_INTERVAL_MS, Math.max(1000, Math.floor(this.idleCloseMs / 4))),
+			);
 			unrefTimer(this.idleTimer);
 		}
 
@@ -435,6 +484,10 @@ export class TranslatorConnection {
 
 	private log(message: string): void {
 		this.runtime.logger.debug(`[${this.connectionId}] ${message}`);
+	}
+
+	private logWarn(message: string): void {
+		this.runtime.logger.warn(`[${this.connectionId}] ${message}`);
 	}
 
 	private logError(message: string, error?: any): void {
@@ -504,13 +557,14 @@ export class TranslatorConnection {
 		}
 		const provider = this.provider;
 		try {
-			// The runtime applies the bearer token the way its transport allows (Node → auth subprotocol,
-			// Worker → Authorization header); only one form is sent (OpenAI rejects both).
-			const ws = this.runtime.createOutboundWebSocket(provider.url, {
-				protocols: [...provider.protocols],
-				bearerToken: provider.apiKey,
-				authSubprotocolPrefix: provider.authSubprotocolPrefix,
-			});
+			// A bearer token goes in the auth subprotocol (Node) or the Authorization header (Worker); a key that
+			// is not a bearer token (Gemini) goes in its header in both. Only one form is sent (OpenAI rejects both).
+			const ws = this.runtime.createOutboundWebSocket(
+				provider.url,
+				provider.auth.kind === 'header'
+					? { protocols: [...provider.protocols], apiKey: { header: provider.auth.header, value: provider.apiKey } }
+					: { protocols: [...provider.protocols], bearerToken: provider.apiKey, authSubprotocolPrefix: provider.auth.subprotocolPrefix },
+			);
 
 			this.log(`Opening ${provider.name} WebSocket for translation to ${this.options.targetLanguage}`);
 
@@ -520,12 +574,16 @@ export class TranslatorConnection {
 				this.log(`${provider.name} WebSocket connected for translation to ${this.options.targetLanguage}`);
 				if (provider.handshake === 'open') {
 					// OpenAI: configure and stream at once.
-					ws.send(JSON.stringify(provider.buildSessionUpdate(this.options.targetLanguage, this.options.voice)));
+					ws.send(JSON.stringify(provider.buildConfigureMessage(this.options.targetLanguage, this.options.voice)));
 					this.markConnected();
 					return;
 				}
+				// Gemini: configure at once; audio may only follow `setupComplete`.
+				if (provider.handshake === 'setup') {
+					ws.send(JSON.stringify(provider.buildConfigureMessage(this.options.targetLanguage, this.options.voice)));
+				}
 				// xAI: the server opens with `session.created`; `session.update` is answered with
-				// `session.updated`, and audio may only follow that (see handleProviderMessage).
+				// `session.updated`, and audio may only follow that (see handleProviderEvent).
 				this.handshakeTimer = setTimeout(() => {
 					if (this.isClosed || this.connectionStatus !== 'pending') return;
 					this.logError(`${provider.name} session not ready ${HANDSHAKE_TIMEOUT_MS}ms after connect for tag ${this.localTag}`);
@@ -568,6 +626,40 @@ export class TranslatorConnection {
 				this.log(
 					`${provider.name} WebSocket closed for tag ${this.localTag}: code=${event.code} reason=${event.reason || 'none'} wasClean=${event.wasClean}`,
 				);
+				// A provider that reports a failure only in the close frame (Gemini: a refused setup is close 1007).
+				const failure = this.isClosed ? undefined : provider.closeFailure(event.code, event.reason);
+				if (failure !== undefined) {
+					this.logError(`${failure} (tag ${this.localTag})`);
+					this.runtime.writeMetric({
+						name: `${provider.id}_api_error`,
+						worker: 'opus-transcriber-proxy',
+						errorType: `close_${event.code}`,
+					});
+					// Notify before doClose() detaches the callbacks.
+					this.onError?.(this.localTag, failure);
+					this.doClose(true, 'error');
+					return;
+				}
+				// Gemini's inactivity close (1008): a provider drop like xAI's idle close, not a failure, but logged at
+				// info so it can be seen (the idle close default is meant to come first).
+				const inactivityClose = provider.inactivityClose(event.code, event.reason);
+				if (!this.isClosed && inactivityClose) {
+					this.runtime.logger.info(
+						`[${this.connectionId}] ${provider.name} closed the session for tag ${this.localTag} for inactivity (close ${event.code}): ${boundErrorText(event.reason)}`,
+					);
+				}
+				// A close code other than normal (1000), going away (1001) or none (1005), or the inactivity close: not
+				// a failure the provider spec names, but worth seeing.
+				if (!this.isClosed && !EXPECTED_CLOSE_CODES.has(event.code ?? 1005) && !inactivityClose) {
+					this.logWarn(
+						`${provider.name} closed the session for tag ${this.localTag} with code ${event.code}: ${boundErrorText(event.reason || 'no reason')}`,
+					);
+					this.runtime.writeMetric({
+						name: `${provider.id}_api_error`,
+						worker: 'opus-transcriber-proxy',
+						errorType: `close_${event.code}`,
+					});
+				}
 				// A session the provider closed within REJECTED_MAX_SESSION_AGE_MS of creation (mid-handshake, right
 				// after it, or after a short run of audio) is reported as `rejected`, so the owner paces the re-dial
 				// instead of opening a new (billable) session per frame or per round trip. One that lived longer was
@@ -587,6 +679,13 @@ export class TranslatorConnection {
 			this.onError?.(this.localTag, `Failed to connect to ${provider.name} service: ${error instanceof Error ? error.message : String(error)}`);
 			this.doClose(true, 'error');
 		}
+	}
+
+	/** Fire onSessionUsable once the session has taken enough audio and has answered with audio. */
+	private reportUsableOnce(): void {
+		if (this.sessionUsableReported || !this.receivedTranslatedAudio || this.sentSamples < SESSION_USABLE_AUDIO_SAMPLES) return;
+		this.sessionUsableReported = true;
+		this.onSessionUsable?.(this.localTag);
 	}
 
 	/** The provider session is ready for audio: flush what buffered while it was pending. */
@@ -834,6 +933,10 @@ export class TranslatorConnection {
 			}
 			this.lastInputAppendAt = now;
 		}
+		// After a goAway the close waits for the source to be quiet (closeIfPaused). The scan runs only then.
+		if (this.closeAtNextPause && pcmContainsSpeech(audioData)) {
+			this.lastSourceSpeechAt = Date.now();
+		}
 
 		if (this.connectionStatus === 'connected' && this.providerWebSocket) {
 			const encodedAudio = safeToBase64(audioData);
@@ -877,20 +980,11 @@ export class TranslatorConnection {
 		}
 
 		try {
-			// Both providers' translation endpoints take the "session."-prefixed client message types:
-			// only session.update, session.input_audio_buffer.append and session.close are accepted.
-			// VAD and response triggering are handled server-side automatically.
-			this.providerWebSocket.send(JSON.stringify({
-				type: 'session.input_audio_buffer.append',
-				audio: encodedAudio,
-			}));
+			this.providerWebSocket.send(JSON.stringify(this.provider.buildAudioMessage(encodedAudio)));
 			// Count toward usage only the participant's audio actually appended (see reportUsageDelta); the
 			// stall fill passes 0.
 			this.sentSamples += sampleCount;
-			if (!this.sessionUsableReported && this.sentSamples >= SESSION_USABLE_AUDIO_SAMPLES) {
-				this.sessionUsableReported = true;
-				this.onSessionUsable?.(this.localTag);
-			}
+			this.reportUsableOnce();
 			this.metricBatcher.increment({
 				name: 'backend_audio_sent',
 				worker: 'opus-transcriber-proxy',
@@ -914,173 +1008,209 @@ export class TranslatorConnection {
 		this.sendAudioToProvider(encodedAudio, flushedSamples);
 	}
 
-	private handleProviderMessage(data: any): void {
+	private handleProviderMessage(data: unknown): void {
 		// xAI does not answer our Close frame, so its socket's listeners outlive doClose by about a second; an
 		// `error` event it sends in that window is not this direction's failure and must not count as one.
 		if (this.isClosed) return;
 		const provider = this.provider;
-		let parsedMessage;
+		let parsedMessage: unknown;
 		try {
-			parsedMessage = JSON.parse(data);
+			parsedMessage = JSON.parse(frameText(data));
 		} catch (parseError) {
 			this.logError(`Failed to parse ${provider.name} message as JSON for tag ${this.localTag}: ${describeParseFailure(parseError, data)}`);
 			return;
 		}
-
-		// JSON.parse can succeed and still yield null (e.g. data was null, a
-		// non-text frame, or the literal "null"). Guard against it so the WS
-		// message listener never throws and crashes the process.
-		if (parsedMessage === null || typeof parsedMessage !== 'object' || typeof parsedMessage.type !== 'string') {
-			this.log(`Ignoring non-object/typeless ${provider.name} message for tag ${this.localTag}`);
-			return;
+		for (const event of provider.parseMessage(parsedMessage)) {
+			// An event can close the direction (an error or a goAway); the rest of the message is then not this direction's.
+			if (this.isClosed) return;
+			this.handleProviderEvent(event);
 		}
+	}
 
-		// Session handshake (xAI): `session.created` opens the exchange, `session.updated` confirms our
-		// configuration and permits audio. OpenAI echoes a `session.updated` too, but it is connected on
-		// open already, so this only acts while the connection is still pending.
-		if (parsedMessage.type === 'session.created') {
-			this.log(`[${this.options.targetLanguage}] ${provider.name} session created: ${JSON.stringify(parsedMessage.session ?? {})}`);
-			if (provider.handshake === 'session' && this.providerWebSocket && this.connectionStatus === 'pending') {
-				this.providerWebSocket.send(JSON.stringify(provider.buildSessionUpdate(this.options.targetLanguage, this.options.voice)));
-			}
-			return;
-		}
-		if (parsedMessage.type === 'session.updated') {
-			this.log(`[${this.options.targetLanguage}] ${provider.name} session updated: ${JSON.stringify(parsedMessage.session ?? {})}`);
-			if (this.connectionStatus === 'pending') {
-				this.markConnected();
-			}
-			return;
-		}
-
-		// Translated audio: base64-encoded PCM16 at 24 kHz, re-encoded to Opus and forwarded as RTP.
-		if (parsedMessage.type === 'session.output_audio.delta') {
-			const delta = parsedMessage.delta;
-			if (delta) {
-				// Latency: capture both TTFA and ongoing-lag on the first
-				// audio.delta of this response window. For a simultaneous
-				// translator the headline metric is TTFA.
-				if (this.measureLatency && this.firstOutputAt === null) {
-					this.firstOutputAt = Date.now();
-					this.responseIndex++;
-					const ttfa = this.firstInputAt !== null
-						? this.firstOutputAt - this.firstInputAt
-						: null;
-					const lastInputToFirstOutput = this.lastInputAppendAt !== null
-						? this.firstOutputAt - this.lastInputAppendAt
-						: null;
-					this.runtime.logger.info(
-						`[${this.connectionId}] [${this.options.targetLanguage}] `
-						+ `Translator latency response=${this.responseIndex} `
-						+ `TTFA=${ttfa}ms lastInputToFirstOutput=${lastInputToFirstOutput}ms`,
-					);
+	private handleProviderEvent(event: TranslationProviderEvent): void {
+		const provider = this.provider;
+		switch (event.kind) {
+			// Session handshake: xAI's `session.created` asks for the configuration, its `session.updated` and
+			// Gemini's `setupComplete` permit audio. OpenAI echoes a `session.updated` too, but it is connected on
+			// open already, so this only acts while the connection is still pending.
+			case 'configure':
+				this.log(`[${this.options.targetLanguage}] ${provider.name} session created: ${event.detail ?? ''}`);
+				if (provider.handshake === 'session' && this.providerWebSocket && this.connectionStatus === 'pending') {
+					this.providerWebSocket.send(JSON.stringify(provider.buildConfigureMessage(this.options.targetLanguage, this.options.voice)));
 				}
-				this.log(`[${this.options.targetLanguage}] Received audio delta, length: ${delta.length}`);
-
-				if (this.encoderStatus === 'ready' && this.opusEncoder) {
-					try {
-						// delta is base64-encoded PCM16 audio at 24kHz
-						const pcmBytes = fromBase64(delta);
-						const opusFrames = this.opusEncoder.encodeFrame(pcmBytes);
-						for (const frame of opusFrames) {
-							// DTX frame: libopus's VAD marked this as comfort-noise/silence, not voice. Don't forward it to
-							// the bridge, don't pace it and don't count it as talk activity. The silence timer (armed only
-							// by the voice frames) then ends the talk after the configured silence, and the RtpTimestamper
-							// inserts the real gap when voice resumes — so a live mic's continuous ambient/near-silent
-							// output no longer holds the talk open forever, and no silence packets are sent downstream.
-							if (frame.inDtx) {
-								this.silenceSinceVoice = true;
-								continue;
-							}
-							// Adjacent to the previous voice frame in the provider's audio: if it reaches the
-							// timestamper late, that is late delivery and not a pause (see sendAudioFrame).
-							const continuesSpeech = !this.silenceSinceVoice;
-							this.silenceSinceVoice = false;
-							if (this.pacer) {
-								this.pacer.push({ data: frame.data, audioLevel: frame.audioLevel, continuesSpeech });
-								if (this.adaptivePacing) {
-									this.followStream(this.pacer);
-								}
-							} else {
-								this.sendAudioFrame(frame.data, frame.audioLevel, continuesSpeech);
-							}
-						}
-					} catch (error) {
-						// The audio of this delta is lost: what follows it does not continue what preceded it.
-						this.silenceSinceVoice = true;
-						this.logError(`Failed to encode or forward audio delta:`, error);
+				return;
+			case 'ready':
+				this.log(`[${this.options.targetLanguage}] ${provider.name} session ready${event.detail ? `: ${event.detail}` : ''}`);
+				if (this.connectionStatus === 'pending') {
+					this.markConnected();
+				}
+				return;
+			case 'audio':
+				this.handleTranslatedAudio(event.pcm);
+				return;
+			case 'transcriptDelta':
+				// Deltas are incremental fragments (append-only), not a cumulative hypothesis. Forward each as an
+				// interim (server.ts gates on `sendBack`/`sendBackInterim`) and concatenate into the run buffer so the
+				// whole utterance can be emitted as the final at the talk-stop boundary (OpenAI and Gemini send no
+				// transcript-done event; see finalizePendingTranscript) or replaced by the provider's own final below.
+				// Suppressed when transcripts disabled.
+				if (this.runtime.config.emitTranscripts) {
+					this.onTranscription?.(event.text, this.options.targetLanguage, /* isInterim */ true);
+					this.transcriptBuffer += event.text;
+					// Extend the talk so it doesn't end (finalizing the transcript / emitting the audio stop) while the
+					// transcript is still streaming past the audio. playoutAhead is 0 — text has no playout. This also
+					// arms the timer when no audio talk is active (a transcript before the first audio frame, or a late
+					// fragment after a talk ended): the buffered transcript then finalizes on its own silence with no
+					// audio stop — preferable to attaching a stray trailing fragment to the next utterance's final.
+					this.armTalkSilenceTimer(0);
+				}
+				return;
+			case 'transcriptFinal':
+				// A per-segment transcript final (xAI). Its text is the segment's whole translation (measured equal to
+				// the concatenated deltas), so emit it as the final now and drop the buffered fragments, instead of
+				// waiting for the talk-stop silence. It lands ~1.5 s after the source phrase ends and typically before
+				// the segment's audio, so the subtitle leads the translated speech. No provider sends a per-segment
+				// AUDIO boundary, so the talk-stop stays silence-driven (armTalkSilenceTimer).
+				if (this.runtime.config.emitTranscripts) {
+					const text = event.text.trim();
+					this.transcriptBuffer = '';
+					if (text) {
+						this.log(`[${this.options.targetLanguage}] transcript final (segment ${event.segment ?? '?'}): ${text}`);
+						this.onTranscription?.(text, this.options.targetLanguage, /* isInterim */ false);
 					}
 				}
-			}
-			return;
+				return;
+			case 'goAway':
+				this.handleGoAway(event.timeLeftMs, event.timeLeftRaw);
+				return;
+			case 'error':
+				this.handleProviderError(event.frame, event.message, event.errorType);
+				return;
+			case 'other':
+				// No provider sends a per-utterance AUDIO boundary event (audio-done / response.done): output audio
+				// streams as deltas, so the talk-stop is driven by the silence timer (armTalkSilenceTimer), and for
+				// OpenAI and Gemini so is the transcript final (finalizePendingTranscript).
+				this.log(`[${this.options.targetLanguage}] Received event: ${event.label}`);
+				return;
+			default:
+				// A new event kind must be handled above: this fails the type check until it is.
+				event satisfies never;
 		}
+	}
 
-		// Transcript stream (text accompaniment of the translated audio).
-		if (parsedMessage.type === 'session.output_transcript.delta') {
-			// Deltas are incremental fragments (append-only), not a cumulative hypothesis. Forward each as an
-			// interim (server.ts gates on `sendBack`/`sendBackInterim`) and concatenate into the run buffer so the
-			// whole utterance can be emitted as the final at the talk-stop boundary (OpenAI sends no transcript-done
-			// event; see finalizePendingTranscript) or replaced by the provider's own final below. Suppressed when
-			// transcripts disabled.
-			if (this.runtime.config.emitTranscripts && typeof parsedMessage.delta === 'string' && parsedMessage.delta) {
-				this.onTranscription?.(parsedMessage.delta, this.options.targetLanguage, /* isInterim */ true);
-				this.transcriptBuffer += parsedMessage.delta;
-				// Extend the talk so it doesn't end (finalizing the transcript / emitting the audio stop) while the
-				// transcript is still streaming past the audio. playoutAhead is 0 — text has no playout. This also
-				// arms the timer when no audio talk is active (a transcript before the first audio frame, or a late
-				// fragment after a talk ended): the buffered transcript then finalizes on its own silence with no
-				// audio stop — preferable to attaching a stray trailing fragment to the next utterance's final.
-				this.armTalkSilenceTimer(0);
-			}
-			return;
+	/** Translated audio: base64-encoded PCM16 at 24 kHz, re-encoded to Opus and forwarded as RTP. */
+	private handleTranslatedAudio(delta: string): void {
+		// Latency: capture both TTFA and ongoing-lag on the first audio of this response window. For a
+		// simultaneous translator the headline metric is TTFA.
+		if (this.measureLatency && this.firstOutputAt === null) {
+			this.firstOutputAt = Date.now();
+			this.responseIndex++;
+			const ttfa = this.firstInputAt !== null
+				? this.firstOutputAt - this.firstInputAt
+				: null;
+			const lastInputToFirstOutput = this.lastInputAppendAt !== null
+				? this.firstOutputAt - this.lastInputAppendAt
+				: null;
+			this.runtime.logger.info(
+				`[${this.connectionId}] [${this.options.targetLanguage}] `
+				+ `Translator latency response=${this.responseIndex} `
+				+ `TTFA=${ttfa}ms lastInputToFirstOutput=${lastInputToFirstOutput}ms`,
+			);
 		}
+		this.log(`[${this.options.targetLanguage}] Received audio delta, length: ${delta.length}`);
 
-		// A per-segment transcript final (xAI). Its `text` is the segment's whole translation (measured equal to
-		// the concatenated deltas), so emit it as the final now and drop the buffered fragments, instead of
-		// waiting for the talk-stop silence. It lands ~1.5 s after the source phrase ends and typically before
-		// the segment's audio, so the subtitle leads the translated speech. Neither provider sends a per-segment
-		// AUDIO boundary, so the talk-stop stays silence-driven (armTalkSilenceTimer).
-		// On a provider without server finals the event falls through to the generic debug line below, so
-		// an endpoint that starts sending it is visible when debugging.
-		if (parsedMessage.type === 'session.output_transcript.updated' && provider.serverTranscriptFinals) {
-			if (this.runtime.config.emitTranscripts) {
-				const text = typeof parsedMessage.text === 'string' ? parsedMessage.text.trim() : '';
-				this.transcriptBuffer = '';
-				if (text) {
-					this.log(`[${this.options.targetLanguage}] transcript final (segment ${parsedMessage.segment_id ?? '?'}): ${text}`);
-					this.onTranscription?.(text, this.options.targetLanguage, /* isInterim */ false);
+		if (this.encoderStatus !== 'ready' || !this.opusEncoder) return;
+		try {
+			const pcmBytes = fromBase64(delta);
+			const opusFrames = this.opusEncoder.encodeFrame(pcmBytes);
+			for (const frame of opusFrames) {
+				// DTX frame: libopus's VAD marked this as comfort-noise/silence, not voice. Don't forward it to
+				// the bridge, don't pace it and don't count it as talk activity. The silence timer (armed only
+				// by the voice frames) then ends the talk after the configured silence, and the RtpTimestamper
+				// inserts the real gap when voice resumes — so a live mic's continuous ambient/near-silent
+				// output no longer holds the talk open forever, and no silence packets are sent downstream.
+				if (frame.inDtx) {
+					this.silenceSinceVoice = true;
+					continue;
+				}
+				// A voice frame: the session has answered (OpenAI and Gemini stream silence too, which does not count).
+				if (!this.receivedTranslatedAudio) {
+					this.receivedTranslatedAudio = true;
+					this.reportUsableOnce();
+				}
+				// Adjacent to the previous voice frame in the provider's audio: if it reaches the
+				// timestamper late, that is late delivery and not a pause (see sendAudioFrame).
+				const continuesSpeech = !this.silenceSinceVoice;
+				this.silenceSinceVoice = false;
+				if (this.pacer) {
+					this.pacer.push({ data: frame.data, audioLevel: frame.audioLevel, continuesSpeech });
+					if (this.adaptivePacing) {
+						this.followStream(this.pacer);
+					}
+				} else {
+					this.sendAudioFrame(frame.data, frame.audioLevel, continuesSpeech);
 				}
 			}
-			return;
+		} catch (error) {
+			// The audio of this delta is lost: what follows it does not continue what preceded it.
+			this.silenceSinceVoice = true;
+			this.logError(`Failed to encode or forward audio delta:`, error);
 		}
+	}
 
-		// Neither provider sends a per-utterance AUDIO boundary event (audio-done / response.done): output audio
-		// streams as deltas, so the talk-stop is driven by the silence timer (armTalkSilenceTimer), and for OpenAI
-		// so is the transcript final (finalizePendingTranscript).
+	/**
+	 * The server will end the session soon (Gemini's `goAway`, before its 60-minute cap). Close at the next
+	 * pause (closeIfPaused): no translated speech playing and no source speech for GO_AWAY_QUIET_MS, which is
+	 * well above the lag of the translation (see the constant). At the latest, close GO_AWAY_MARGIN_MS before the
+	 * time the server named. The close is `remote`, so the owner reopens the direction at once on the next
+	 * frame; the frames that arrive while the new session connects are buffered, not lost.
+	 */
+	private handleGoAway(timeLeftMs: number | undefined, timeLeftRaw: string | undefined): void {
+		if (this.closeAtNextPause) return;
+		this.closeAtNextPause = true;
+		// The source may have spoken just before the goAway, so the quiet period starts now.
+		this.lastSourceSpeechAt = Date.now();
+		const deadlineMs = Math.max(0, (timeLeftMs ?? GO_AWAY_DEFAULT_TIME_LEFT_MS) - GO_AWAY_MARGIN_MS);
+		const timeLeft = timeLeftMs !== undefined ? `${timeLeftMs} ms` : timeLeftRaw !== undefined ? `unreadable: ${JSON.stringify(timeLeftRaw)}` : 'not given';
+		this.runtime.logger.info(
+			`[${this.connectionId}] [${this.options.targetLanguage}] ${this.provider.name} will end the session for tag ${this.localTag} ` +
+				`(time left: ${timeLeft}); closing at the next pause, at the latest in ${deadlineMs} ms`,
+		);
+		this.goAwayTimer = setTimeout(() => this.doClose(true, 'remote'), deadlineMs);
+		unrefTimer(this.goAwayTimer);
+		this.goAwayCheckTimer = setInterval(() => this.closeIfPaused(), GO_AWAY_CHECK_INTERVAL_MS);
+		unrefTimer(this.goAwayCheckTimer);
+	}
 
-		this.log(`[${this.options.targetLanguage}] Received event: ${parsedMessage.type}`);
+	/** After a goAway: close when no translated speech plays and the source has been quiet for GO_AWAY_QUIET_MS. */
+	private closeIfPaused(): void {
+		if (!this.closeAtNextPause || this.isClosed) return;
+		if (this.talkActive || (this.pacer && this.pacer.queuedFrames > 0)) return;
+		if (Date.now() - this.lastSourceSpeechAt < GO_AWAY_QUIET_MS) return;
+		this.doClose(true, 'remote');
+	}
 
-		if (parsedMessage.type === 'error') {
-			this.logError(`${provider.name} sent error message for ${this.localTag}: ${describeErrorFrame(parsedMessage)}`);
-			// xAI names a voice it does not know when answering session.update; learn it so the directions
-			// that would use it fall back from their reopen on (see translate/voices.ts for the chain).
-			const refusedVoice = provider.takesVoice ? refusedVoiceOf(String(parsedMessage.error?.message ?? '')) : undefined;
-			if (refusedVoice !== undefined && markVoiceRefused(refusedVoice)) {
-				this.logError(
-					`${provider.name} does not know voice '${refusedVoice}' (XAI_TRANSLATION_VOICES or XAI_TRANSLATION_VOICE); ` +
-						`it is skipped from now on in this process: affected directions take the next voice of the list, ` +
-						`else XAI_TRANSLATION_VOICE, else ${provider.name}'s default, from their reopen on`,
-				);
-			}
-			this.runtime.writeMetric({
-				name: `${provider.id}_api_error`,
-				worker: 'opus-transcriber-proxy',
-				errorType: refusedVoice !== undefined ? 'unknown_voice' : 'api_error',
-			});
-			// Notify before doClose() detaches the callbacks.
-			this.onError?.(this.localTag, `${provider.name} service sent error message: ${describeErrorFrame(parsedMessage)}`);
-			this.doClose(true, 'error');
+	private handleProviderError(frame: unknown, message: string, errorType?: string): void {
+		const provider = this.provider;
+		this.logError(`${provider.name} sent error message for ${this.localTag}: ${describeErrorFrame(frame)}`);
+		// xAI names a voice it does not know when answering session.update; learn it so the directions
+		// that would use it fall back from their reopen on (see translate/voices.ts for the chain).
+		const refusedVoice = provider.takesVoice ? refusedVoiceOf(message) : undefined;
+		if (refusedVoice !== undefined && markVoiceRefused(refusedVoice)) {
+			this.logError(
+				`${provider.name} does not know voice '${refusedVoice}' (XAI_TRANSLATION_VOICES or XAI_TRANSLATION_VOICE); ` +
+					`it is skipped from now on in this process: affected directions take the next voice of the list, ` +
+					`else XAI_TRANSLATION_VOICE, else ${provider.name}'s default, from their reopen on`,
+			);
 		}
+		this.runtime.writeMetric({
+			name: `${provider.id}_api_error`,
+			worker: 'opus-transcriber-proxy',
+			errorType: refusedVoice !== undefined ? 'unknown_voice' : (errorType ?? 'api_error'),
+		});
+		// Notify before doClose() detaches the callbacks.
+		this.onError?.(this.localTag, `${provider.name} service sent error message: ${describeErrorFrame(frame)}`);
+		this.doClose(true, 'error');
 	}
 
 	/**
@@ -1206,8 +1336,11 @@ export class TranslatorConnection {
 			this.transcriptBuffer = '';
 			return;
 		}
-		const transcript = this.transcriptBuffer;
+		// Trimmed: Gemini's fragments start with a space (" a todos."), so a run that starts mid-sentence would
+		// otherwise give a final with a leading space. xAI's server finals are trimmed the same way.
+		const transcript = this.transcriptBuffer.trim();
 		this.transcriptBuffer = '';
+		if (!transcript) return;
 		this.log(`[${this.options.targetLanguage}] transcript final: ${transcript}`);
 		this.onTranscription?.(transcript, this.options.targetLanguage, /* isInterim */ false);
 	}
@@ -1241,6 +1374,8 @@ export class TranslatorConnection {
 				`bytes=${this.talkBytes} durationMs=${duration}`,
 		);
 		this.onTalkStop?.(this.localTag, stopTimestamp, { bytesSent: this.talkBytes, duration });
+		// A pause a `goAway` may wait for (handleGoAway). doClose calls endTalk too; isClosed is set by then.
+		this.closeIfPaused();
 	}
 
 	// Report the audio duration translated (appended to the provider) since the previous report. Fired on a
@@ -1277,6 +1412,14 @@ export class TranslatorConnection {
 		if (this.handshakeTimer !== undefined) {
 			clearTimeout(this.handshakeTimer);
 			this.handshakeTimer = undefined;
+		}
+		if (this.goAwayTimer !== undefined) {
+			clearTimeout(this.goAwayTimer);
+			this.goAwayTimer = undefined;
+		}
+		if (this.goAwayCheckTimer !== undefined) {
+			clearInterval(this.goAwayCheckTimer);
+			this.goAwayCheckTimer = undefined;
 		}
 		if (this.idleTimer !== undefined) {
 			clearInterval(this.idleTimer);
