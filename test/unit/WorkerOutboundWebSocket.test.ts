@@ -193,6 +193,22 @@ describe('WorkerOutboundWebSocket', () => {
 		expect(errors[0].message.length).toBeLessThan(300);
 	});
 
+	it('reports a refused upgrade with the status alone when its body does not arrive', async () => {
+		vi.useFakeTimers();
+		try {
+			globalThis.fetch = vi.fn(async () => ({ status: 503, webSocket: null, text: () => new Promise<string>(() => {}) })) as any;
+
+			const ws = new WorkerOutboundWebSocket('wss://example.com/rt');
+			const errors: any[] = [];
+			ws.addEventListener('error', (e) => errors.push(e));
+
+			await vi.advanceTimersByTimeAsync(2_000);
+			expect(errors.map((e) => e.message)).toEqual(['outbound WebSocket upgrade failed (HTTP 503)']);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it('a synchronous fetch throw is still delivered to listeners attached after the constructor', async () => {
 		// Without the microtask-deferred connect, a synchronous throw would dispatch error/close
 		// before the caller can attach listeners, and the failure would be lost.
