@@ -14,7 +14,7 @@
 
 name: "Integration tests (container/worker x opus-backend x endpoint x provider)"
 
-# Hits live provider APIs (OpenAI/Deepgram/xAI) on every PR — real cost and network flake accepted
+# Hits live provider APIs (OpenAI/Deepgram/xAI/Gemini) on every PR — real cost and network flake accepted
 # as a tradeoff for catching integration regressions before merge. See test/integration/MATRIX.md
 # for the full cell list and rationale. Cells whose API key secret isn't set are soft-skipped
 # (scripts/integration-test.mjs exits 0), so this is safe to enable before all keys are added.
@@ -32,7 +32,7 @@ concurrency:
 
 jobs:
     # Build the WASM dist artifacts and the (both-backends) Docker image once, share with every
-    # matrix cell below. Avoids each of the 12 `runtime: container` cells recompiling native Opus +
+    # matrix cell below. Avoids each of the 14 `runtime: container` cells recompiling native Opus +
     # rebundling from scratch.
     build-artifacts:
         runs-on: "ubuntu-latest"
@@ -108,11 +108,13 @@ jobs:
                     - { runtime: container, opusBackend: wasm, endpoint: transcribe, provider: openai }
                     - { runtime: container, opusBackend: wasm, endpoint: transcribe, provider: deepgram }
                     - { runtime: container, opusBackend: wasm, endpoint: transcribe, provider: xai }
+                    - { runtime: container, opusBackend: wasm, endpoint: transcribe, provider: gemini }
                     # runtime=container, opus-backend=native, endpoint=transcribe
                     - { runtime: container, opusBackend: native, endpoint: transcribe, provider: dummy }
                     - { runtime: container, opusBackend: native, endpoint: transcribe, provider: openai }
                     - { runtime: container, opusBackend: native, endpoint: transcribe, provider: deepgram }
                     - { runtime: container, opusBackend: native, endpoint: transcribe, provider: xai }
+                    - { runtime: container, opusBackend: native, endpoint: transcribe, provider: gemini }
                     # runtime=container, endpoint=translate, both speech-to-speech providers, both opus backends
                     - { runtime: container, opusBackend: wasm, endpoint: translate, provider: openai }
                     - { runtime: container, opusBackend: native, endpoint: translate, provider: openai }
@@ -171,3 +173,4 @@ jobs:
                   OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
                   DEEPGRAM_API_KEY: ${{ secrets.DEEPGRAM_API_KEY }}
                   XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
+                  GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
