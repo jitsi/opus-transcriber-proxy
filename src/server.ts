@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { AgentFailureCode, AgentLifecycleState, DialConfigResult, ProvisioningClient } from './agent/ProvisioningClient';
 import http from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -23,7 +23,7 @@ import { parseConfigOverrides } from './serverInfo';
 import { extractSessionParameters, type ISessionParameters, redactCredentials } from './utils';
 import { TranscriberProxy, type TranscriptionMessage } from './transcriberproxy';
 import { TranslatorProxy } from './translatorproxy';
-import { AgentProxy, CLOSE_CODE_ENDPOINT_UNREACHABLE, ENDPOINT_UNREACHABLE } from './agentproxy';
+import { AgentProxy, CLOSE_CODE_ENDPOINT_UNREACHABLE, ENDPOINT_UNREACHABLE, type AgentCloseCause } from './agentproxy';
 import { closeReason } from './agent/closeReason';
 import { DialResolution, ResolvedDial, resolveDial } from './agent/dial';
 import type { MixStats } from './agent/mix/SourceTrack';
@@ -31,6 +31,8 @@ import { mixEventCounts } from './agent/mix/metrics';
 import { resolveMixConfig } from './agent/mixConfig';
 import { assertPublicEndpointHost, endpointPortError, hostAllowed, hostDenied } from './agent/endpointGuard';
 import { openEndpointSocket } from './agent/endpointSocket';
+import { DEFAULT_AGENT_ENCODING } from './agent/mediaFormat';
+import { agentSessionLogger, logSafeId } from './agent/sessionLogger';
 import { RequestFilteringHttpAgent, RequestFilteringHttpsAgent } from 'request-filtering-agent';
 import { normalizeTargetLanguage } from './TranslatorConnection';
 import { resolveTranslationProvider } from './translate/provider';
@@ -189,8 +191,9 @@ function failAgentPermanently(
 		report: boolean,
 		metricReason: 'config' | 'ssrf',
 		code: AgentFailureCode = 'invalid_config'): void {
-	logger.warn(`Failing /agent connection for agent ${ids.agentId ?? '?'} permanently: ${reason}`);
-	getInstruments().agentDialFailuresTotal.add(1, { reason: metricReason });
+	logger.warn(`Failing /agent connection for agent ${logSafeId(ids.agentId)} permanently: ${reason}`);
+	// A failure that is not reported (the agent is gone, or nothing names it) has no code to count under.
+	getInstruments().agentDialFailuresTotal.add(1, { reason: metricReason, code: report ? code : 'none' });
 	if (report && ids.conference !== undefined && ids.agentId !== undefined) {
 		void provisioning().report(ids.conference, ids.agentId, 'failed', reason, code);
 	}
@@ -198,6 +201,9 @@ function failAgentPermanently(
 		ws.close(CLOSE_CODE_ENDPOINT_UNREACHABLE, closeReason(reason));
 	});
 }
+
+/** Why an /agent upgrade was refused with an HTTP error: the `reason` label of otp_agent_upgrade_rejections_total. */
+type AgentUpgradeRejection = 'disabled' | 'unauthorized' | 'no_secret' | 'dial_config_unavailable';
 
 /**
  * Handles an /agent WebSocket upgrade: enforces the enable flag, the optional shared secret gating the
@@ -209,14 +215,15 @@ async function handleAgentUpgrade(
 		socket: import('stream').Duplex,
 		head: Buffer,
 		parameters: ISessionParameters): Promise<void> {
-	const reject = (status: string, body: string, logMessage: string) => {
+	const reject = (status: string, body: string, logMessage: string, metricReason: AgentUpgradeRejection) => {
 		logger.error(`Rejecting /agent connection: ${logMessage}`);
+		getInstruments().agentUpgradeRejectionsTotal.add(1, { reason: metricReason });
 		socket.write(`HTTP/1.1 ${status}\r\n\r\n${body}`);
 		socket.destroy();
 	};
 
 	if (!config.enableAgent) {
-		reject('404 Not Found', 'Agent endpoint disabled', 'agent endpoint disabled');
+		reject('404 Not Found', 'Agent endpoint disabled', 'agent endpoint disabled', 'disabled');
 
 		return;
 	}
@@ -229,13 +236,13 @@ async function handleAgentUpgrade(
 		const token = Array.isArray(rawToken) ? rawToken[0] : rawToken;
 
 		if (token === undefined || !secretsEqual(token, config.agent.sharedSecret)) {
-			reject('401 Unauthorized', 'Invalid or missing agent token', 'invalid or missing X-Agent-Token');
+			reject('401 Unauthorized', 'Invalid or missing agent token', 'invalid or missing X-Agent-Token', 'unauthorized');
 
 			return;
 		}
 	} else if (!config.agent.allowUnauthenticated) {
 		// Said once at startup too: an open /agent dials any agent with the customer's credentials.
-		reject('503 Service Unavailable', 'Agent endpoint requires AGENT_SHARED_SECRET', 'AGENT_SHARED_SECRET is not set');
+		reject('503 Service Unavailable', 'Agent endpoint requires AGENT_SHARED_SECRET', 'AGENT_SHARED_SECRET is not set', 'no_secret');
 
 		return;
 	}
@@ -244,7 +251,7 @@ async function handleAgentUpgrade(
 
 	if (resolution.kind === 'transient') {
 		// The bridge retries a refused upgrade, which is what a provisioning hiccup deserves.
-		reject('400 Bad Request', resolution.reason, resolution.reason);
+		reject('400 Bad Request', resolution.reason, resolution.reason, 'dial_config_unavailable');
 
 		return;
 	}
@@ -263,7 +270,7 @@ async function handleAgentUpgrade(
 
 	// A denied host fails as an unreachable one does, code included, and only where the port list and the allowlist would let it through.
 	if (portError === null && hostAllowed(host, config.agent.allowedHosts) && hostDenied(host, config.agent.deniedHosts)) {
-		logger.warn(`Agent ${ids.agentId ?? '?'}: endpoint host is in AGENT_DENIED_HOSTS (host=${host})`);
+		logger.warn(`Agent ${logSafeId(ids.agentId)}: endpoint host is in AGENT_DENIED_HOSTS (host=${host})`);
 		failAgentPermanently(request, socket, head, ids, ENDPOINT_UNREACHABLE, true, 'ssrf', 'endpoint_unavailable');
 
 		return;
@@ -295,10 +302,19 @@ function kvOverridden(): ReadonlySet<string> {
 }
 
 function handleAgentConnection(ws: WebSocket, endpoint: AgentEndpoint) {
-	logger.info(`New /agent connection, endpoint host=${new URL(endpoint.url).hostname}`);
+	// The id the customer gets in `info`, made here so that the session's own lines are logged under it too.
+	const sessionId = randomUUID();
+	const log = agentSessionLogger(logger, endpoint.agentId, sessionId);
+	const host = new URL(endpoint.url).hostname;
+	const instruments = getInstruments();
+	const startedAt = Date.now();
+
+	// The one line with the whole session id and the meeting, which the bridge and the meeting server log under.
+	const meeting = logSafeId(endpoint.meetingId);
+	log.info(`New /agent connection: session=${sessionId} meeting=${meeting} fanIn=${endpoint.fanIn} endpoint host=${host}`);
 	if (endpoint.unknownMixOptions !== undefined) {
 		// The names come from the agent's own config: quoted, and cut, so they cannot split or flood the line.
-		logger.warn(`Agent ${endpoint.agentId ?? '?'}: ignoring unknown mix options ${JSON.stringify(endpoint.unknownMixOptions.slice(0, 16)).slice(0, 400)}`);
+		log.warn(`ignoring unknown mix options ${JSON.stringify(endpoint.unknownMixOptions.slice(0, 16)).slice(0, 400)}`);
 	}
 
 	const agentSession = new AgentProxy(
@@ -314,10 +330,11 @@ function handleAgentConnection(ws: WebSocket, endpoint: AgentEndpoint) {
 					maxPayload: AGENT_ENDPOINT_MAX_MESSAGE_BYTES,
 					agent: filteringAgent(url),
 				}, config.agent.dialTimeoutMs, () => {
-					logger.warn(`Agent ${endpoint.agentId ?? '?'}: endpoint did not open within ${config.agent.dialTimeoutMs} ms`);
+					log.warn(`endpoint did not open within ${config.agent.dialTimeoutMs} ms`);
 				}) as unknown as IWebSocket,
 			customParameters: endpoint.customParameters,
 			agentId: endpoint.agentId,
+			sessionId,
 			// The customer-facing room name only; the JID stays internal (status reports use it).
 			conference: endpoint.publicConference,
 			meetingId: endpoint.meetingId,
@@ -327,12 +344,20 @@ function handleAgentConnection(ws: WebSocket, endpoint: AgentEndpoint) {
 			// Each option on its own: the agent's inline value, else this deployment's variable (KV included), else the default.
 			...(endpoint.fanIn === 'mix' ? { mix: resolveMixConfig(config.agent.mix, endpoint.mix, kvOverridden()) } : {}),
 		},
-		createNodeTranslationRuntime(),
+		{ ...createNodeTranslationRuntime(), logger: log },
 	);
 	activeAgentSessions.add(agentSession);
+	// Counted once the session exists, so that each start has the `closed` below to match it.
+	instruments.agentSessionStartsTotal.add(1, { fan_in: endpoint.fanIn, encoding: endpoint.encoding ?? DEFAULT_AGENT_ENCODING });
+	instruments.agentSessionsActive.add(1);
 
-	agentSession.on('closed', () => {
+	agentSession.on('closed', (cause: AgentCloseCause) => {
 		activeAgentSessions.delete(agentSession);
+		const durationSec = (Date.now() - startedAt) / 1000;
+		instruments.agentSessionsActive.add(-1);
+		instruments.agentSessionEndsTotal.add(1, { cause });
+		instruments.agentSessionDurationSeconds.record(durationSec);
+		log.info(`session closed: cause=${cause} duration=${durationSec.toFixed(1)}s`);
 		if (ws.readyState === ws.OPEN) {
 			ws.close();
 		}
@@ -349,7 +374,7 @@ function handleAgentConnection(ws: WebSocket, endpoint: AgentEndpoint) {
 	});
 
 	agentSession.on('error', (message: string) => {
-		logger.error(`Agent session error (endpoint host=${new URL(endpoint.url).hostname}): ${message}`);
+		log.error(`Agent session error (endpoint host=${host}): ${message}`);
 	});
 
 	// The gateway is the only component that sees the customer leg, so it reports its lifecycle itself. Reports are
@@ -357,12 +382,17 @@ function handleAgentConnection(ws: WebSocket, endpoint: AgentEndpoint) {
 	let reports: Promise<void> = Promise.resolve();
 	agentSession.on('lifecycle', ({ state, reason, code }: { state: AgentLifecycleState; reason?: string; code?: AgentFailureCode }) => {
 		const { conference, agentId } = endpoint;
+		if (state === 'active') {
+			instruments.agentDialDurationSeconds.record((Date.now() - startedAt) / 1000);
+		}
+		// The reason is logged where it was decided; this line is the state the agent is reported in.
+		log.info(`lifecycle ${state}${code !== undefined ? ` code=${code}` : ''}`);
 		if (conference !== undefined && agentId !== undefined) {
 			reports = reports.then(() => state === 'failed'
 				? provisioning().report(conference, agentId, state, reason, code)
 				: provisioning().report(conference, agentId, state, reason));
 		} else if (provisioning().enabled) {
-			logger.warn(`Agent lifecycle ${state} not reported: the dial URL carries no conference/agentId`);
+			log.warn(`Agent lifecycle ${state} not reported: the dial URL carries no conference/agentId`);
 		}
 	});
 

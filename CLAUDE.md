@@ -163,6 +163,7 @@ src/
 │   ├── endpointGuard.ts       # Refuses customer endpoints on private or internal addresses, denied hosts and ports not allowed
 │   ├── endpointSocket.ts      # Opens the socket to a customer endpoint, with one deadline for the whole handshake
 │   ├── closeReason.ts         # Cuts a WebSocket close reason to its 123 bytes
+│   ├── sessionLogger.ts       # Puts the agent and the session id before every log line of an /agent session
 │   ├── mediaFormat.ts         # audio/l16 | audio/opus, and the duration of an Opus packet
 │   ├── fanIn.ts               # per-source | dominant | mix
 │   ├── mixConfig.ts           # The mix fan-in's options and their four layers (default, variable, KV, inline)

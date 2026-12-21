@@ -75,6 +75,35 @@ All metrics are prefixed with `otp_` (opus-transcriber-proxy).
 | `otp_transcription_latency_seconds` | `provider` | 0.5, 1, 2, 5, 10, 30 | Audio to transcription latency |
 | `otp_session_duration_seconds` | | 60, 300, 600, 1800, 3600, 7200 | Session lifetime |
 
+### Voice agents (`/agent`)
+
+One `/agent` session is one connection from the bridge and one dial of the customer endpoint. The bridge connects
+again after it loses the endpoint in the middle of a session, so one agent in a meeting can be several sessions.
+
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| `otp_agent_sessions_active` | Gauge | | Open sessions |
+| `otp_agent_session_starts_total` | Counter | `fan_in`, `encoding` | Sessions started: the upgrade was accepted |
+| `otp_agent_session_ends_total` | Counter | `cause` | Sessions ended, by why (table below) |
+| `otp_agent_upgrade_rejections_total` | Counter | `reason` | Upgrades refused with an HTTP error, before any session: `disabled` (404), `unauthorized` (401), `no_secret` (503), `dial_config_unavailable` (400, the provisioning API could not be reached, or it answered with no dial config the relay can use). The bridge tries a refused upgrade again, and each try counts |
+| `otp_agent_dial_failures_total` | Counter | `reason`, `code` | Connections failed for good before any dial. `reason`: `config` (no dial config the relay can act on, which includes an agent that no longer exists) or `ssrf` (the endpoint guard refused the host or the port). `code`: the failure code the agent is reported with (`invalid_config`, `endpoint_unavailable`), or `none` for a failure that is not reported, such as an agent that was dismissed while the bridge was connecting again |
+| `otp_agent_status_reports_given_up_total` | Counter | `state` | Lifecycle reports to the provisioning API that gave up after all retries. The agent then stays in a wrong state there |
+| `otp_agent_mix_events_total` | Counter | `event` | What the `mix` fan-in did: packets in and frames out, and what went wrong with them |
+| `otp_agent_dial_duration_seconds` | Histogram (0.1, 0.25, 0.5, 1, 2.5, 5, 10) | | Time for the customer endpoint to open. Successful dials only |
+| `otp_agent_session_duration_seconds` | Histogram (1, 10, 60, 300, 600, 1800, 3600, 7200) | | Session lifetime, from the accepted upgrade to the close |
+
+The `cause` of `otp_agent_session_ends_total`:
+
+| `cause` | The session ended because | The bridge then |
+|---------|---------------------------|-----------------|
+| `bridge_closed` | The bridge closed its socket: the agent was dismissed, the meeting ended, or the bridge went away | |
+| `agent_ended` | The agent sent `end` | Does not connect again |
+| `dial_failed` | The customer endpoint did not open (unreachable, refused, closed before it opened, or the dial timeout) | Does not connect again |
+| `protocol_violation` | The agent broke the media contract | Does not connect again |
+| `endpoint_lost` | The customer socket closed or failed after it had opened | Connects again |
+| `internal_error` | A codec or the mixer failed in the relay | Connects again |
+| `host_closed` | The relay closed the session itself, as at shutdown | Connects again |
+
 ## Resource Attributes
 
 The following resource attributes are set on all metrics:
@@ -116,6 +145,15 @@ rate(otp_backend_errors_total[5m])
 
 # Audio throughput (bytes/sec)
 rate(otp_client_audio_bytes_total[5m])
+
+# Voice agent sessions that ended for a cause other than the bridge or the agent, by cause
+sum by (cause) (rate(otp_agent_session_ends_total{cause!~"bridge_closed|agent_ended"}[5m]))
+
+# Share of voice agent sessions whose customer endpoint did not open
+sum(rate(otp_agent_session_ends_total{cause="dial_failed"}[15m])) / sum(rate(otp_agent_session_starts_total[15m]))
+
+# Voice agent dial time p95
+histogram_quantile(0.95, sum by (le) (rate(otp_agent_dial_duration_seconds_bucket[5m])))
 
 # Session duration p50
 histogram_quantile(0.50, sum(rate(otp_session_duration_seconds_bucket[5m])) by (le))
@@ -188,7 +226,34 @@ The following labels are set on all logs (same as metrics):
 
 # Rate of errors
 count_over_time({service_name="opus-transcriber-proxy", level="error"}[5m])
+
+# Every line of one voice agent, over all its sessions
+{service_name="opus-transcriber-proxy"} |= "[agent-support "
+
+# The voice agent sessions of one meeting, with the session id of each (in the id, a character other than a letter, a digit, _ or - is logged as _)
+{service_name="opus-transcriber-proxy"} |= "New /agent connection" |= "meeting=<meeting id>"
+
+# Voice agent sessions that lost the customer endpoint
+{service_name="opus-transcriber-proxy"} |= "session closed: cause=endpoint_lost"
 ```
+
+### Voice agent sessions
+
+Every line that an `/agent` session writes itself starts with `[<agent id> <first 8 characters of the session id>]`.
+The session id is the `sessionId` the customer endpoint gets in `info`, so a customer who gives it finds the session.
+The lines about its status reports to the provisioning API (`Status report for agent ...`) come from a client that all
+sessions share: they name the agent and the conference and have no prefix. A session logs:
+
+- `New /agent connection: session=<session id> meeting=<meeting id> fanIn=<fan-in> endpoint host=<host>` when it
+  starts. This is the one line with the whole session id and the meeting id, which the bridge and the meeting server
+  log too.
+- `lifecycle <active | failed | ended>`, with `code=<failure code>` on a failure, for each state it reports for the
+  agent.
+- `session closed: cause=<cause> duration=<seconds>s` when it ends. The causes are those of
+  `otp_agent_session_ends_total`.
+
+A connection that is refused before a session starts has no session id: it logs `Rejecting /agent connection: ...` or
+`Failing /agent connection for agent <agent id> permanently: ...`.
 
 ### Local Testing with Loki
 
