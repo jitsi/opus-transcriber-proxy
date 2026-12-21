@@ -148,7 +148,7 @@ vi.mock('../../src/agentproxy', () => ({
 	// Plain class (not vi.fn) so mockReset doesn't clear the implementation.
 	AgentProxy: class {
 		handlers: Record<string, (...args: any[]) => void> = {};
-		constructor(_ws: unknown, public options: any) {
+		constructor(_ws: unknown, public options: any, public runtime: any) {
 			agentSessions.push(this);
 		}
 		on(event: string, handler: (...args: any[]) => void) {
@@ -159,6 +159,8 @@ vi.mock('../../src/agentproxy', () => ({
 
 // The status reports server.ts gave the provisioning client, as their arguments.
 const statusReports = vi.hoisted(() => [] as unknown[][]);
+// What the provisioning client answers a dial config request with; unset, the API did not answer.
+const dialConfig = vi.hoisted(() => ({ result: undefined as unknown }));
 
 vi.mock('../../src/agent/ProvisioningClient', () => ({
 	// Plain class (not vi.fn) so mockReset doesn't clear the implementation.
@@ -166,6 +168,10 @@ vi.mock('../../src/agent/ProvisioningClient', () => ({
 		enabled = true;
 		async report(...args: unknown[]) {
 			statusReports.push(args);
+		}
+		// What a connection without the dev endpoint parameter gets.
+		async fetchDialConfig() {
+			return dialConfig.result ?? { status: 'unavailable', reason: 'provisioning API unavailable' };
 		}
 	},
 }));
@@ -610,6 +616,28 @@ describe('HTTP request handler', () => {
 		return JSON.parse(res.end.mock.calls[0][0]);
 	}
 
+	/** Mocks every /agent instrument: mockReset (vitest config) clears the instruments mock before each test. */
+	function mockAgentInstruments() {
+		const instruments = {
+			agentUpgradeRejectionsTotal: { add: vi.fn() },
+			agentDialFailuresTotal: { add: vi.fn() },
+			agentSessionStartsTotal: { add: vi.fn() },
+			agentSessionEndsTotal: { add: vi.fn() },
+			agentSessionsActive: { add: vi.fn() },
+			agentDialDurationSeconds: { record: vi.fn() },
+			agentSessionDurationSeconds: { record: vi.fn() },
+		};
+		vi.mocked(getInstruments).mockReturnValue(instruments as any);
+
+		return instruments;
+	}
+
+	/** A duration counted from an upgrade made in this test: not negative, and not counted from the epoch. */
+	function expectSecondsSinceUpgrade(seconds: number) {
+		expect(seconds).toBeGreaterThanOrEqual(0);
+		expect(seconds).toBeLessThan(60);
+	}
+
 	it('returns live session counts as JSON on GET /status', () => {
 		(sessionManager.getStats as any).mockReturnValue({ active: 2, detached: 1 });
 		const res = makeMockRes();
@@ -641,6 +669,7 @@ describe('HTTP request handler', () => {
 			paceLeadMs: 0,
 		};
 		wss.handleUpgrade = (_req: unknown, _socket: unknown, _head: unknown, done: (ws: unknown) => void) => done(makeMockWs());
+		mockAgentInstruments();
 		agentSessions.length = 0;
 
 		try {
@@ -690,8 +719,7 @@ describe('HTTP request handler', () => {
 			};
 			const bridgeWs = makeMockWs();
 			wss.handleUpgrade = (_req: unknown, _socket: unknown, _head: unknown, done: (ws: unknown) => void) => done(bridgeWs);
-			// mockReset (vitest config) clears the instruments mock before each test; a refused dial is counted.
-			vi.mocked(getInstruments).mockReturnValue({ agentDialFailuresTotal: { add: vi.fn() } } as any);
+			mockAgentInstruments();
 			agentSessions.length = 0;
 
 			try {
@@ -830,8 +858,7 @@ describe('HTTP request handler', () => {
 			};
 			const bridgeWs = makeMockWs();
 			wss.handleUpgrade = (_req: unknown, _socket: unknown, _head: unknown, done: (ws: unknown) => void) => done(bridgeWs);
-			// mockReset (vitest config) clears the instruments mock before each test; a refused dial is counted.
-			vi.mocked(getInstruments).mockReturnValue({ agentDialFailuresTotal: { add: vi.fn() } } as any);
+			mockAgentInstruments();
 			agentSessions.length = 0;
 			statusReports.length = 0;
 
@@ -932,6 +959,182 @@ describe('HTTP request handler', () => {
 				},
 				{ deniedHosts: ['agent.example'] },
 			);
+		});
+	});
+
+	describe('the metrics and log lines of an /agent session', () => {
+		/**
+		 * Upgrades /agent for agent-1 in meeting m-1 with `endpoint` (the dev parameter) under the given agent settings,
+		 * runs `check` with the instruments and the socket the upgrade was written to, and puts the config back.
+		 * `dialConfigResult` is what the provisioning API answers when the dev parameter is off.
+		 */
+		async function upgradeAgent(
+			endpoint: string,
+			agent: Record<string, unknown>,
+			check: (instruments: ReturnType<typeof mockAgentInstruments>, socket: { write: any; destroy: any }) => Promise<void>,
+			enableAgent = true,
+			dialConfigResult?: unknown,
+		) {
+			const original = {
+				enableAgent: (mockedConfig as any).enableAgent,
+				agent: (mockedConfig as any).agent,
+				handleUpgrade: wss.handleUpgrade,
+			};
+			(mockedConfig as any).enableAgent = enableAgent;
+			(mockedConfig as any).agent = {
+				sharedSecret: '',
+				allowUnauthenticated: true,
+				allowEndpointParam: true,
+				requireWss: true,
+				allowedHosts: [],
+				deniedHosts: [],
+				allowedPorts: [],
+				dialTimeoutMs: 10000,
+				allowPrivateEndpoints: true, // skips the endpoint guard's DNS lookup
+				paceLeadMs: 0,
+				...agent,
+			};
+			wss.handleUpgrade = (_req: unknown, _socket: unknown, _head: unknown, done: (ws: unknown) => void) => done(makeMockWs());
+			const instruments = mockAgentInstruments();
+			const socket = { write: vi.fn(), destroy: vi.fn() };
+			agentSessions.length = 0;
+			dialConfig.result = dialConfigResult;
+
+			try {
+				upgradeHandler(
+					{
+						url: `/agent?conference=room%40muc&agentId=agent-1&meeting=m-1&endpoint=${encodeURIComponent(endpoint)}`,
+						method: 'GET',
+						headers: { host: 'localhost' },
+					},
+					socket,
+					Buffer.alloc(0),
+				);
+				await check(instruments, socket);
+			} finally {
+				agentSessions.forEach((session) => session.handlers.closed?.('host_closed'));
+				(mockedConfig as any).enableAgent = original.enableAgent;
+				(mockedConfig as any).agent = original.agent;
+				wss.handleUpgrade = original.handleUpgrade;
+			}
+		}
+
+		it('counts a session when it starts, and its cause and length when it closes', async () => {
+			await upgradeAgent('wss://agent.example/ws', {}, async (instruments) => {
+				await vi.waitFor(() => expect(agentSessions).toHaveLength(1));
+
+				expect(instruments.agentSessionStartsTotal.add.mock.calls).toEqual([[1, { fan_in: 'mix', encoding: 'audio/l16' }]]);
+				expect(instruments.agentSessionsActive.add.mock.calls).toEqual([[1]]);
+				expect(instruments.agentSessionEndsTotal.add).not.toHaveBeenCalled();
+
+				agentSessions[0].handlers.closed('endpoint_lost');
+
+				expect(instruments.agentSessionsActive.add.mock.calls).toEqual([[1], [-1]]);
+				expect(instruments.agentSessionEndsTotal.add.mock.calls).toEqual([[1, { cause: 'endpoint_lost' }]]);
+				expect(instruments.agentSessionDurationSeconds.record).toHaveBeenCalledTimes(1);
+				expectSecondsSinceUpgrade(instruments.agentSessionDurationSeconds.record.mock.calls[0][0]);
+				expect(logger.info).toHaveBeenCalledWith(expect.stringMatching(/session closed: cause=endpoint_lost duration=\d+\.\ds$/));
+			});
+		});
+
+		it('records the time of the dial once the session is active', async () => {
+			await upgradeAgent('wss://agent.example/ws', {}, async (instruments) => {
+				await vi.waitFor(() => expect(agentSessions).toHaveLength(1));
+
+				agentSessions[0].handlers.lifecycle({ state: 'active' });
+
+				expect(instruments.agentDialDurationSeconds.record).toHaveBeenCalledTimes(1);
+				expectSecondsSinceUpgrade(instruments.agentDialDurationSeconds.record.mock.calls[0][0]);
+				expect(logger.info).toHaveBeenCalledWith(expect.stringMatching(/lifecycle active$/));
+			});
+		});
+
+		it('records no dial time for a session whose dial fails', async () => {
+			await upgradeAgent('wss://agent.example/ws', {}, async (instruments) => {
+				await vi.waitFor(() => expect(agentSessions).toHaveLength(1));
+
+				agentSessions[0].handlers.lifecycle({ state: 'failed', reason: 'endpoint unreachable', code: 'endpoint_unavailable' });
+
+				expect(instruments.agentDialDurationSeconds.record).not.toHaveBeenCalled();
+				// The code and not the reason: the reason is logged where the failure was decided.
+				expect(logger.info).toHaveBeenCalledWith(expect.stringMatching(/lifecycle failed code=endpoint_unavailable$/));
+			});
+		});
+
+		it('gives the session its id, and logs its lines under the agent and the start of that id', async () => {
+			await upgradeAgent('wss://agent.example/ws', {}, async () => {
+				await vi.waitFor(() => expect(agentSessions).toHaveLength(1));
+
+				const { sessionId } = agentSessions[0].options;
+				const prefix = `[agent-1 ${sessionId.slice(0, 8)}] `;
+
+				expect(sessionId).toMatch(/^[0-9a-f-]{36}$/);
+				expect(logger.info).toHaveBeenCalledWith(
+					`${prefix}New /agent connection: session=${sessionId} meeting=m-1 fanIn=mix endpoint host=agent.example`,
+				);
+
+				agentSessions[0].handlers.error('socket hang up');
+
+				expect(logger.error).toHaveBeenCalledWith(`${prefix}Agent session error (endpoint host=agent.example): socket hang up`);
+
+				// The session's own lines (the proxy's, the mixer's) go through the logger of the runtime it is given.
+				agentSessions[0].runtime.logger.warn('agent: endpoint WebSocket closed: code=1006');
+
+				expect(logger.warn).toHaveBeenCalledWith(`${prefix}agent: endpoint WebSocket closed: code=1006`);
+			});
+		});
+
+		it('counts a refused upgrade by its reason, and starts no session', async () => {
+			const refused: Array<[Record<string, unknown>, boolean, string, string]> = [
+				[{}, false, 'disabled', '404'],
+				[{ sharedSecret: 's3cret' }, true, 'unauthorized', '401'],
+				[{ allowUnauthenticated: false }, true, 'no_secret', '503'],
+				// Without the dev endpoint parameter the dial config is asked of the provisioning API.
+				[{ allowEndpointParam: false }, true, 'dial_config_unavailable', '400'],
+			];
+			for (const [agent, enableAgent, reason, status] of refused) {
+				await upgradeAgent(
+					'wss://agent.example/ws',
+					agent,
+					async (instruments, socket) => {
+						await vi.waitFor(() => expect(socket.destroy).toHaveBeenCalled());
+
+						expect(socket.write).toHaveBeenCalledWith(expect.stringContaining(`HTTP/1.1 ${status}`));
+						expect(instruments.agentUpgradeRejectionsTotal.add.mock.calls).toEqual([[1, { reason }]]);
+						expect(instruments.agentSessionStartsTotal.add).not.toHaveBeenCalled();
+						expect(agentSessions).toHaveLength(0);
+					},
+					enableAgent,
+				);
+			}
+		});
+
+		it('counts a dial it fails for good with the code it reports for the agent', async () => {
+			const failed: Array<[string, Record<string, unknown>, { reason: string; code: string }]> = [
+				['ws://agent.example/ws', {}, { reason: 'config', code: 'invalid_config' }],
+				['wss://agent.example:8443/ws', { allowedPorts: [443] }, { reason: 'ssrf', code: 'invalid_config' }],
+				['wss://agent.example/ws', { deniedHosts: ['agent.example'] }, { reason: 'ssrf', code: 'endpoint_unavailable' }],
+			];
+			for (const [endpoint, agent, labels] of failed) {
+				await upgradeAgent(endpoint, agent, async (instruments) => {
+					await vi.waitFor(() => expect(instruments.agentDialFailuresTotal.add).toHaveBeenCalled());
+
+					expect(instruments.agentDialFailuresTotal.add.mock.calls).toEqual([[1, labels]]);
+					expect(instruments.agentSessionStartsTotal.add).not.toHaveBeenCalled();
+				});
+			}
+		});
+
+		it('counts a failure it does not report, as for an agent that no longer exists, under no code', async () => {
+			const check = async (instruments: ReturnType<typeof mockAgentInstruments>) => {
+				await vi.waitFor(() => expect(instruments.agentDialFailuresTotal.add).toHaveBeenCalled());
+
+				expect(instruments.agentDialFailuresTotal.add.mock.calls).toEqual([[1, { reason: 'config', code: 'none' }]]);
+				expect(statusReports).toEqual([]);
+			};
+
+			statusReports.length = 0;
+			await upgradeAgent('wss://agent.example/ws', { allowEndpointParam: false }, check, true, { status: 'gone' });
 		});
 	});
 });
