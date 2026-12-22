@@ -27,6 +27,12 @@ describe('agent dial resolution', () => {
 		});
 	});
 
+	it('passes on that the agent was invited with chat, and nothing when it was not', () => {
+		expect(resolveDial({ status: 'ok', config: { ...ok, chat: true } }, true)).toMatchObject({ kind: 'dial', dial: { chat: true } });
+		const without = resolveDialConfig(ok, true);
+		expect(without.kind === 'dial' && 'chat' in without.dial).toBe(false);
+	});
+
 	it('gives a dial config that names no fan-in the default: the mix, or per-source for Opus', () => {
 		expect(resolveDialConfig(ok, true)).toMatchObject({ kind: 'dial', dial: { fanIn: 'mix' } });
 		expect(resolveDialConfig({ ...ok, mediaFormat: { encoding: 'audio/l16' }, mix: { bufferMs: 80 } }, true)).toMatchObject({

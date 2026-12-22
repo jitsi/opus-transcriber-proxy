@@ -29,6 +29,8 @@
  * - audio/opus: no transcoding in either direction; the agent's 20 ms packets carry a decoded audio level
  * - speakers: the bridge's speaker order is passed on; the dominant fan-in forwards only the first source's audio
  * - mix: every source is decoded and summed into one stream on the tag `mix`; `info.mix` and `speakers.mixed`
+ * - chat: the room's messages go to the agent as `chat` events, and the agent's `chat` events are written to the room,
+ *   within the limits, in order, and never in a log line
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -1080,7 +1082,7 @@ describe('AgentProxy', () => {
 
 			const messages = endpointWs.sentJson();
 			expect(messages.find((m) => m.event === 'info').fanIn).toBe('per-source');
-			expect(messages.find((m) => m.event === 'info').version).toBe('1.2');
+			expect(messages.find((m) => m.event === 'info').version).toBe('1.3');
 			expect(messages.find((m) => m.event === 'info').mix).toBeUndefined();
 			expect(messages.find((m) => m.event === 'speakers').mixed).toBeUndefined();
 			const speakers = messages.find((m) => m.event === 'speakers');
@@ -1324,6 +1326,439 @@ describe('AgentProxy', () => {
 				expect(bridgeWs.closed).toBe(true);
 				expect(endpointWs.closed).toBe(true);
 			});
+		});
+	});
+
+	describe('chat', () => {
+		const MESSAGE = {
+			id: 'm-8841',
+			text: 'Where are we on the release?',
+			from: { id: '3f2a9c1e', displayName: 'Dana' },
+			mentionsAgent: true,
+			timestamp: 1797951600000,
+		};
+
+		/** A host's chat that records what the proxy does with it. A post waits until the test answers it. */
+		function fakeChat(extra: Record<string, unknown> = {}) {
+			const chat = {
+				opened: 0,
+				closed: 0,
+				deliver: (_message: any) => undefined as void,
+				posts: [] as Array<{ text: string; inReplyTo?: string; answer: (result: any) => void; fail: (error: unknown) => void }>,
+				options: {
+					open: (onMessage: (message: any) => void) => {
+						chat.opened++;
+						chat.deliver = onMessage;
+						return { close: () => void chat.closed++ };
+					},
+					post: (text: string, inReplyTo?: string) =>
+						new Promise<any>((resolve, reject) => chat.posts.push({ text, inReplyTo, answer: resolve, fail: reject })),
+					...extra,
+				} as any,
+			};
+			return chat;
+		}
+
+		async function openWithChat(chat = fakeChat(), extra: Record<string, unknown> = {}) {
+			const proxy = createProxy({ chat: chat.options, ...extra });
+			const events: string[] = [];
+			proxy.on('chatEvent', (event: string) => events.push(event));
+			await settle();
+			endpointWs.fire('open', {});
+			return { proxy, chat, events };
+		}
+
+		/** Lets a chain of promises run to its end. */
+		async function flush() {
+			for (let i = 0; i < 20; i++) {
+				await Promise.resolve();
+			}
+		}
+
+		function write(chat: unknown) {
+			endpointWs.receive({ event: 'chat', chat } as any);
+		}
+
+		/** Every line the proxy logged, at any level. */
+		function logged(): string {
+			return ['debug', 'info', 'warn', 'error']
+				.flatMap((level) => runtime.logger[level].mock.calls.map((call: unknown[]) => call.map((arg) => (arg instanceof Error ? `${arg.name} ${arg.message}` : String(arg))).join(' ')))
+				.join('\n');
+		}
+
+		it('announces chat in info only for an agent invited with it', async () => {
+			createProxy();
+			await settle();
+			endpointWs.fire('open', {});
+			const without = endpointWs.sentJson().find((m) => m.event === 'info');
+			expect(without.version).toBe('1.3');
+			expect(without).not.toHaveProperty('chat');
+
+			endpointWs = new MockWebSocket();
+			await openWithChat();
+			expect(endpointWs.sentJson().find((m) => m.event === 'info').chat).toBe(true);
+		});
+
+		it("opens the room's chat once, after the agent's socket opened and active was reported, and closes it with the session", async () => {
+			const chat = fakeChat();
+			const order: string[] = [];
+			const open = chat.options.open;
+			chat.options.open = (onMessage: any) => {
+				order.push('chat');
+				return open(onMessage);
+			};
+			const proxy = createProxy({ chat: chat.options });
+			proxy.on('lifecycle', (e: any) => order.push(e.state));
+			await settle();
+			expect(chat.opened).toBe(0);
+
+			endpointWs.fire('open', {});
+			expect(order).toEqual(['active', 'chat']);
+
+			proxy.close();
+			proxy.close();
+			expect(chat.opened).toBe(1);
+			expect(chat.closed).toBe(1);
+		});
+
+		it('does not open the chat of a session whose dial failed', async () => {
+			const chat = fakeChat();
+			const proxy = createProxy({ chat: chat.options });
+			proxy.on('error', () => undefined);
+			await settle();
+			endpointWs.fire('error', { message: 'connect ECONNREFUSED 127.0.0.1:9094' });
+			expect(chat.opened).toBe(0);
+		});
+
+		it('carries on without the chat when the host cannot open it', async () => {
+			const chat = fakeChat({
+				open: () => {
+					throw new Error(`cannot open, last message was: ${MESSAGE.text}`);
+				},
+			});
+			const { proxy } = await openWithChat(chat);
+			expect(runtime.logger.error).toHaveBeenCalledWith("agent: the room's chat could not be opened: Error");
+			expect(bridgeWs.closed).toBe(false);
+			expect(() => proxy.close()).not.toThrow();
+		});
+
+		it('passes a message of the room on as a chat event with the next sequence number and the fields of the contract only', async () => {
+			const { chat, events } = await openWithChat();
+			const before = endpointWs.sentJson();
+			const next = before[before.length - 1].sequenceNumber + 1;
+
+			chat.deliver({ ...MESSAGE, to: 'someone', from: { ...MESSAGE.from, jid: 'dana@example.com' } });
+			chat.deliver({ text: 'second', from: { id: 'abc12345' }, mentionsAgent: false, timestamp: 1797951601000 });
+
+			expect(endpointWs.sentJson().slice(before.length)).toEqual([
+				{ event: 'chat', chat: MESSAGE, sequenceNumber: next },
+				{
+					event: 'chat',
+					chat: { text: 'second', from: { id: 'abc12345' }, mentionsAgent: false, timestamp: 1797951601000 },
+					sequenceNumber: next + 1,
+				},
+			]);
+			expect(events).toEqual(['delivered', 'delivered']);
+		});
+
+		it('passes nothing on once the session closed', async () => {
+			const { proxy, chat, events } = await openWithChat();
+			proxy.close();
+			const sent = endpointWs.sent.length;
+			chat.deliver(MESSAGE);
+			expect(endpointWs.sent.length).toBe(sent);
+			expect(events).toEqual([]);
+		});
+
+		it('writes what the agent sends to the room, one message at a time and in the order sent', async () => {
+			const { chat, events } = await openWithChat();
+			write({ text: 'first' });
+			write({ text: 'second', inReplyTo: 'm-8841' });
+			write({ text: 'third', inReplyTo: null });
+			await flush();
+			expect(chat.posts.map((p) => [p.text, p.inReplyTo])).toEqual([['first', undefined]]);
+
+			chat.posts[0].answer({ status: 'posted', id: 'x-1' });
+			await flush();
+			expect(chat.posts.map((p) => [p.text, p.inReplyTo])).toEqual([
+				['first', undefined],
+				['second', 'm-8841'],
+			]);
+
+			chat.posts[1].answer({ status: 'posted' });
+			await flush();
+			expect(chat.posts[2]).toMatchObject({ text: 'third', inReplyTo: undefined });
+			chat.posts[2].answer({ status: 'posted' });
+			await flush();
+			expect(events).toEqual(['posted', 'posted', 'posted']);
+			// The agent is told nothing of it: the protocol has no result event.
+			expect(endpointWs.sentJson().filter((m) => m.event === 'chat')).toEqual([]);
+		});
+
+		it('drops what an agent that was not invited with chat writes, and says so once', async () => {
+			const proxy = createProxy();
+			const events: string[] = [];
+			proxy.on('chatEvent', (event: string) => events.push(event));
+			await settle();
+			endpointWs.fire('open', {});
+
+			write({ text: 'hello' });
+			write({ text: 'hello again' });
+
+			expect(events).toEqual(['dropped_off', 'dropped_off']);
+			expect(runtime.logger.info.mock.calls.filter(([line]: [string]) => /chat is not on/.test(line)).length).toBe(1);
+			expect(bridgeWs.closed).toBe(false);
+		});
+
+		it('drops a message that cannot be written, and says why without its text', async () => {
+			const { chat, events } = await openWithChat();
+			const secret = 'do-not-log-this';
+			const invalid: unknown[] = [
+				undefined,
+				'text',
+				[secret],
+				{},
+				{ text: 7 },
+				{ text: '' },
+				{ text: ' \n\t ' },
+				{ text: `${secret}${'x'.repeat(4097)}` },
+				// 4098 bytes in 2049 characters.
+				{ text: 'é'.repeat(2049) },
+				{ text: secret, inReplyTo: '' },
+				{ text: secret, inReplyTo: 7 },
+				{ text: secret, inReplyTo: 'm-1\n' },
+				{ text: secret, inReplyTo: 'x'.repeat(129) },
+				{ text: secret, inReplyTo: 'é'.repeat(65) },
+			];
+			for (const message of invalid) {
+				write(message);
+			}
+			await flush();
+			expect(chat.posts).toEqual([]);
+			expect(events).toEqual(invalid.map(() => 'dropped_invalid'));
+			// The first at info, the others at debug: an agent can send as many as it likes.
+			expect(runtime.logger.info.mock.calls.filter(([line]: [string]) => /dropped a chat message/.test(line)).length).toBe(1);
+			expect(runtime.logger.debug.mock.calls.filter(([line]: [string]) => /dropped a chat message/.test(line)).length).toBe(invalid.length - 1);
+			expect(runtime.logger.debug).toHaveBeenCalledWith('agent: dropped a chat message: the text is 4112 bytes, more than 4096');
+			expect(logged()).not.toContain(secret);
+			expect(bridgeWs.closed).toBe(false);
+
+			// The longest that is taken, and the longest id.
+			write({ text: 'é'.repeat(2048), inReplyTo: 'x'.repeat(128) });
+			await flush();
+			expect(chat.posts.length).toBe(1);
+		});
+
+		it('takes the longest text from its options', async () => {
+			const { chat, events } = await openWithChat(fakeChat({ maxTextBytes: 5 }));
+			write({ text: '123456' });
+			write({ text: '12345' });
+			await flush();
+			expect(chat.posts.map((p) => p.text)).toEqual(['12345']);
+			expect(events).toEqual(['dropped_invalid']);
+		});
+
+		it('writes no more than its messages a minute, and writes again in the next minute', async () => {
+			vi.useFakeTimers();
+			vi.setSystemTime(1_797_951_600_000);
+			const post = vi.fn(async () => ({ status: 'posted' }));
+			const { events } = await openWithChat(fakeChat({ post, maxPostsPerMinute: 2 }));
+
+			write({ text: 'one' });
+			write({ text: 'two' });
+			write({ text: 'three' });
+			vi.setSystemTime(1_797_951_600_000 + 59_999);
+			write({ text: 'four' });
+			await flush();
+			expect(post.mock.calls.map(([text]) => text)).toEqual(['one', 'two']);
+			expect(events).toEqual(['dropped_rate_limited', 'dropped_rate_limited', 'posted', 'posted']);
+			expect(runtime.logger.warn.mock.calls.filter(([line]: [string]) => /more than 2 chat messages in a minute/.test(line)).length).toBe(1);
+
+			vi.setSystemTime(1_797_951_600_000 + 60_000);
+			write({ text: 'five' });
+			write({ text: 'six' });
+			write({ text: 'seven' });
+			await flush();
+			expect(post.mock.calls.map(([text]) => text)).toEqual(['one', 'two', 'five', 'six']);
+			expect(runtime.logger.warn.mock.calls.filter(([line]: [string]) => /more than 2 chat messages in a minute/.test(line)).length).toBe(2);
+			vi.useRealTimers();
+		});
+
+		it('writes 20 messages a minute by default', async () => {
+			const post = vi.fn(async () => ({ status: 'posted' }));
+			const { events } = await openWithChat(fakeChat({ post }));
+			for (let i = 0; i < 22; i++) {
+				write({ text: `message ${i}` });
+				await flush();
+			}
+			expect(post).toHaveBeenCalledTimes(20);
+			expect(events.filter((event) => event === 'dropped_rate_limited').length).toBe(2);
+		});
+
+		it('does not count a message that is not valid against the minute', async () => {
+			const post = vi.fn(async () => ({ status: 'posted' }));
+			await openWithChat(fakeChat({ post, maxPostsPerMinute: 1 }));
+			write({ text: '' });
+			write({ text: 'valid' });
+			await flush();
+			expect(post).toHaveBeenCalledTimes(1);
+		});
+
+		it('drops what comes on top of 16 messages that the meeting has not answered, and takes more once it answers', async () => {
+			const { chat, events } = await openWithChat(fakeChat({ maxPostsPerMinute: 100 }));
+			for (let i = 0; i < 18; i++) {
+				write({ text: `message ${i}` });
+			}
+			await flush();
+			expect(chat.posts.length).toBe(1);
+			expect(events).toEqual(['dropped_backlog', 'dropped_backlog']);
+			expect(runtime.logger.warn.mock.calls.filter(([line]: [string]) => /16 chat messages wait/.test(line)).length).toBe(1);
+
+			chat.posts[0].answer({ status: 'posted' });
+			await flush();
+			write({ text: 'one more' });
+			write({ text: 'one too many' });
+			for (let i = 1; i < 17; i++) {
+				await flush();
+				chat.posts[i].answer({ status: 'posted' });
+			}
+			await flush();
+			expect(chat.posts.map((p) => p.text)).toEqual([...Array.from({ length: 16 }, (_, i) => `message ${i}`), 'one more']);
+			expect(events.filter((event) => event === 'dropped_backlog').length).toBe(3);
+			expect(events.filter((event) => event === 'posted').length).toBe(17);
+			// Said once a session.
+			expect(runtime.logger.warn.mock.calls.filter(([line]: [string]) => /16 chat messages wait/.test(line)).length).toBe(1);
+		});
+
+		it('counts a message the meeting refused, one that did not reach it and one whose post threw, and goes on', async () => {
+			const { chat, events } = await openWithChat();
+			write({ text: 'refused' });
+			write({ text: 'failed' });
+			write({ text: 'thrown' });
+			write({ text: 'taken' });
+			await flush();
+			chat.posts[0].answer({ status: 'refused', httpStatus: 409 });
+			await flush();
+			chat.posts[1].answer({ status: 'failed', reason: 'provisioning API answered 503' });
+			await flush();
+			chat.posts[2].fail(new TypeError('the request with "thrown" could not be sent'));
+			await flush();
+			chat.posts[3].answer({ status: 'posted' });
+			await flush();
+
+			expect(events).toEqual(['dropped_refused', 'dropped_failed', 'dropped_failed', 'posted']);
+			expect(runtime.logger.info).toHaveBeenCalledWith('agent: the meeting did not take a chat message: HTTP 409');
+			expect(runtime.logger.warn).toHaveBeenCalledWith('agent: a chat message did not reach the meeting: provisioning API answered 503');
+			expect(runtime.logger.warn).toHaveBeenCalledWith('agent: a chat message did not reach the meeting: TypeError');
+			expect(logged()).not.toContain('thrown');
+			expect(bridgeWs.closed).toBe(false);
+		});
+
+		it('only counts an answer that comes after the session closed', async () => {
+			const { proxy, chat, events } = await openWithChat();
+			write({ text: 'first' });
+			write({ text: 'second' });
+			await flush();
+			proxy.close();
+			chat.posts[0].answer({ status: 'refused', httpStatus: 404 });
+			await flush();
+			// What the agent wrote before the session closed is still sent.
+			chat.posts[1].answer({ status: 'failed', reason: 'provisioning API unreachable: timeout' });
+			await flush();
+
+			expect(events).toEqual(['dropped_refused', 'dropped_failed']);
+			expect(logged()).not.toMatch(/did not take|did not reach/);
+		});
+
+		it('does not wait for audio, and clear drops none of it', async () => {
+			const chat = fakeChat();
+			// A small lead, so that the agent's audio stays queued in the pacer.
+			await openWithChat(chat, { paceLeadMs: 20 });
+			bridgeWs.receive({ event: 'sources', exports: [], requests: ['agent1-a0'] });
+			for (let i = 0; i < 5; i++) {
+				endpointWs.receive({ event: 'media', media: { payload: PCM_B64 } });
+			}
+			write({ text: 'said while the audio waits' });
+			write({ text: 'behind it' });
+			await flush();
+			expect(chat.posts.map((p) => p.text)).toEqual(['said while the audio waits']);
+
+			endpointWs.receive({ event: 'clear' });
+			chat.posts[0].answer({ status: 'posted' });
+			await flush();
+			expect(chat.posts.map((p) => p.text)).toEqual(['said while the audio waits', 'behind it']);
+		});
+
+		it('reports ended only when what the agent wrote before it left has had its answer', async () => {
+			const { proxy, chat } = await openWithChat();
+			const lifecycle: string[] = [];
+			proxy.on('lifecycle', (e: any) => lifecycle.push(e.state));
+
+			write({ text: 'Goodbye' });
+			write({ text: 'And thanks' });
+			endpointWs.receive({ event: 'end' });
+			await flush();
+			expect(bridgeWs.closeCode).toBe(CLOSE_CODE_AGENT_ENDED);
+			expect(chat.closed).toBe(1);
+			expect(lifecycle).toEqual([]);
+
+			chat.posts[0].answer({ status: 'posted' });
+			await flush();
+			expect(lifecycle).toEqual([]);
+			chat.posts[1].fail(new Error('no answer'));
+			await flush();
+			expect(lifecycle).toEqual(['ended']);
+		});
+
+		it('reports ended after 10 s when the meeting has not answered what the agent wrote before it left', async () => {
+			vi.useFakeTimers();
+			const { proxy, chat } = await openWithChat();
+			const lifecycle: string[] = [];
+			proxy.on('lifecycle', (e: any) => lifecycle.push(e.state));
+
+			write({ text: 'Goodbye' });
+			endpointWs.receive({ event: 'end' });
+			await flush();
+			vi.advanceTimersByTime(9_999);
+			expect(lifecycle).toEqual([]);
+			vi.advanceTimersByTime(1);
+			expect(lifecycle).toEqual(['ended']);
+
+			// An answer that comes after that reports nothing more.
+			chat.posts[0].answer({ status: 'posted' });
+			await flush();
+			expect(lifecycle).toEqual(['ended']);
+		});
+
+		it('reports ended at once when the agent wrote nothing that waits', async () => {
+			const { proxy } = await openWithChat();
+			const lifecycle: string[] = [];
+			proxy.on('lifecycle', (e: any) => lifecycle.push(e.state));
+			endpointWs.receive({ event: 'end' });
+			expect(lifecycle).toEqual(['ended']);
+		});
+
+		it('keeps the text of every message, in either direction, out of the log', async () => {
+			const { proxy, chat } = await openWithChat(fakeChat({ maxPostsPerMinute: 3 }));
+			const texts = ['from-the-room', 'posted-text', 'refused-text', 'failed-text', 'limited-text', 'reply-id-77'];
+			chat.deliver({ ...MESSAGE, text: texts[0] });
+			write({ text: texts[1], inReplyTo: texts[5] });
+			write({ text: texts[2] });
+			write({ text: texts[3] });
+			write({ text: texts[4] });
+			await flush();
+			chat.posts[0].answer({ status: 'posted', id: 'x-1' });
+			await flush();
+			chat.posts[1].answer({ status: 'refused', httpStatus: 400 });
+			await flush();
+			chat.posts[2].answer({ status: 'failed', reason: 'provisioning API answered 502' });
+			await flush();
+			proxy.close();
+
+			const lines = logged();
+			for (const text of texts) {
+				expect(lines).not.toContain(text);
+			}
 		});
 	});
 

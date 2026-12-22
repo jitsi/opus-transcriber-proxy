@@ -338,6 +338,18 @@ describe('decideConfigOverride', () => {
 		});
 	});
 
+	it("takes an agent's chat limits within the ranges the container reads them in", () => {
+		for (const [name, min, max] of [['AGENT_CHAT_MAX_LENGTH', 1, 65536], ['AGENT_CHAT_MAX_PER_MINUTE', 1, 600]] as const) {
+			const type = typeOf(name);
+			for (const value of [min, max]) {
+				expect(decideConfigOverride(name, type, j({ value, until: -1 }), NOW), `${name}=${value}`).toMatchObject({ applied: true, value: String(value) });
+			}
+			for (const value of [min - 1, max + 1, 1.5, 'many']) {
+				expect(decideConfigOverride(name, type, j({ value, until: -1 }), NOW), `${name}=${value}`).toMatchObject({ applied: false, level: 'error' });
+			}
+		}
+	});
+
 	it('normalizes the /agent host allowlist the way the container reads it', () => {
 		const d = decideConfigOverride('AGENT_ALLOWED_HOSTS', typeOf('AGENT_ALLOWED_HOSTS'), j({ value: ' A.Example.com, ,b.example.org ', until: -1 }), NOW);
 		expect(d).toMatchObject({ applied: true, value: 'a.example.com,b.example.org' });
