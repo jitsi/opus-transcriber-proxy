@@ -69,6 +69,20 @@ export const CLOSE_CODE_ENDPOINT_UNREACHABLE = 4002;
 /** The reason of a dial that got no HTTP answer, and of one to a host the deployment denies (server.ts). */
 export const ENDPOINT_UNREACHABLE = 'endpoint unreachable';
 
+/** Why a session closed, given with its `closed` event. A metric label: keep the set small and the names stable. */
+export type AgentCloseCause =
+	/** The agent was dismissed, the meeting ended, or the bridge went away. */
+	| 'bridge_closed'
+	| 'agent_ended'
+	| 'dial_failed'
+	/** The customer socket closed or failed after it had opened; the bridge redials. */
+	| 'endpoint_lost'
+	| 'protocol_violation'
+	/** A codec or the mixer failed in the relay; the bridge redials. */
+	| 'internal_error'
+	/** As at shutdown. */
+	| 'host_closed';
+
 /** A short, stable reason for a failed dial, fitting the 123-byte WebSocket close reason. */
 export function dialFailureReason(message: string): string {
 	const refused = /Unexpected server response: (\d+)/.exec(message);
@@ -98,6 +112,8 @@ export interface AgentProxyOptions {
 	agentId?: string;
 	conference?: string;
 	meetingId?: string;
+	/** The per-dial id carried in `info`, when the host has one (it logs under it). Default: a new UUID. */
+	sessionId?: string;
 	/**
 	 * Opens the outbound WebSocket to the customer endpoint. Injected by the host (server.ts uses
 	 * `ws` with forwarded auth headers); NOT the runtime's OpenAI-shaped factory, whose bearer-token
@@ -183,7 +199,7 @@ export class AgentProxy extends Emitter {
 	private readonly options: AgentProxyOptions;
 
 	/** Per-dial id, so the customer can tell a redial from a new session. */
-	private readonly sessionId = globalThis.crypto.randomUUID();
+	private readonly sessionId: string;
 	private readonly runtime: TranslationRuntime;
 
 	private readonly sources = new Map<string, SourceState>();
@@ -262,12 +278,15 @@ export class AgentProxy extends Emitter {
 	private readonly talkSilenceTimeoutMs: number;
 
 	private isClosed = false;
+	/** Set by a close the session decides itself; unset when the host closes it. */
+	private closeCause?: AgentCloseCause;
 
 	constructor(ws: IWebSocket, options: AgentProxyOptions, runtime: TranslationRuntime) {
 		super();
 		this.ws = ws;
 		this.options = options;
 		this.runtime = runtime;
+		this.sessionId = options.sessionId ?? globalThis.crypto.randomUUID();
 		this.talkSilenceTimeoutMs = runtime.config.talkSilenceTimeoutMs ?? 350;
 		this.opus = options.encoding === 'audio/opus';
 		// A mix is decoded audio. The dial resolution refuses `mix` with Opus, so this pair is a caller's mistake;
@@ -301,7 +320,7 @@ export class AgentProxy extends Emitter {
 				onFatal: (reason) => {
 					// As when the return path's encoder fails: closing lets the bridge redial, and the failure shows.
 					this.emit('error', `mix: ${reason}`);
-					this.close();
+					this.closeFor('internal_error');
 				},
 			});
 		}
@@ -310,7 +329,7 @@ export class AgentProxy extends Emitter {
 			if (!this.isClosed) {
 				this.runtime.logger.info(`agent: bridge WebSocket closed: ${describeClose(event)}`);
 			}
-			this.close();
+			this.closeFor('bridge_closed');
 		});
 		this.ws.addEventListener('error', (event) => {
 			const message = (event as { message?: string }).message ?? 'WebSocket error';
@@ -380,7 +399,16 @@ export class AgentProxy extends Emitter {
 		} catch {
 			// already closing/closed
 		}
-		this.emit('closed');
+		this.emit('closed', this.closeCause ?? 'host_closed');
+	}
+
+	/** Closes for a cause the session decided itself; a session that is already closed keeps its first cause. */
+	private closeFor(cause: AgentCloseCause, code?: number, reason?: string): void {
+		if (this.isClosed) {
+			return;
+		}
+		this.closeCause = cause;
+		this.close(code, reason);
 	}
 
 	// ---------------------------------------------------------------- bridge leg
@@ -740,7 +768,7 @@ export class AgentProxy extends Emitter {
 				this.endpointStatus = 'failed';
 				this.emit('error', message);
 				// Mid-session loss: a normal close lets the bridge redial (session retry).
-				this.close();
+				this.closeFor('endpoint_lost');
 			});
 			endpointWs.addEventListener('close', (event) => {
 				if (this.endpointStatus === 'pending') {
@@ -754,7 +782,7 @@ export class AgentProxy extends Emitter {
 				if (this.endpointStatus !== 'failed') {
 					this.endpointStatus = 'closed';
 				}
-				this.close();
+				this.closeFor('endpoint_lost');
 			});
 
 			this.sendToEndpoint({
@@ -789,7 +817,7 @@ export class AgentProxy extends Emitter {
 		this.emit('error', message);
 		// Close the bridge leg before reporting: the report makes jicofo drop the connect within milliseconds, and the
 		// bridge should see our terminal code rather than its own close racing it.
-		this.close(CLOSE_CODE_ENDPOINT_UNREACHABLE, reason);
+		this.closeFor('dial_failed', CLOSE_CODE_ENDPOINT_UNREACHABLE, reason);
 		this.reportTerminal('failed', reason, 'endpoint_unavailable');
 	}
 
@@ -883,7 +911,7 @@ export class AgentProxy extends Emitter {
 			}
 			case 'end':
 				this.runtime.logger.info('agent: end (agent-initiated teardown)');
-				this.close(CLOSE_CODE_AGENT_ENDED, 'agent ended');
+				this.closeFor('agent_ended', CLOSE_CODE_AGENT_ENDED, 'agent ended');
 				this.reportTerminal('ended', 'agent ended');
 				break;
 			case 'pong':
@@ -925,13 +953,16 @@ export class AgentProxy extends Emitter {
 					this.encoderStatus = 'failed';
 					this.runtime.logger.error('agent: failed to initialise encoder:', error);
 					this.emit('error', 'Opus encoder initialisation failed');
-					this.close();
+					this.closeFor('internal_error');
 				});
 		} catch (error) {
 			this.encoderStatus = 'failed';
 			this.runtime.logger.error('agent: failed to create encoder:', error);
-			this.emit('error', 'Opus encoder creation failed');
-			this.close();
+			// Deferred as the dial is: this runs in the constructor, before the host has wired its handlers.
+			queueMicrotask(() => {
+				this.emit('error', 'Opus encoder creation failed');
+				this.closeFor('internal_error');
+			});
 		}
 	}
 
@@ -1079,7 +1110,7 @@ export class AgentProxy extends Emitter {
 		this.runtime.logger.warn(`agent: ${reason}`);
 		this.endpointClose = { code: CLOSE_CODE_POLICY_VIOLATION, reason: closeReason(reason) };
 		this.endpointStatus = 'failed';
-		this.close(CLOSE_CODE_ENDPOINT_UNREACHABLE, closeReason(reason));
+		this.closeFor('protocol_violation', CLOSE_CODE_ENDPOINT_UNREACHABLE, closeReason(reason));
 		this.reportTerminal('failed', reason, 'protocol_violation');
 	}
 

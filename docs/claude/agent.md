@@ -69,7 +69,38 @@ that one from ever expiring. At the deadline the pending socket is terminated, w
 the addresses and ports the relay tried, so it goes to the relay's log only, as `agent: endpoint WebSocket error: ...`
 and as the session's `error` event, which `server.ts` logs with the endpoint host.
 Status reports retry five times with doubling backoff, with a hard deadline and a 64 KiB body cap per request, and count a
-give-up in `otp_agent_status_reports_given_up_total`; permanent dial failures count in `otp_agent_dial_failures_total`.
+give-up in `otp_agent_status_reports_given_up_total`; permanent dial failures count in `otp_agent_dial_failures_total`,
+with the failure code the agent is reported with as the `code` label, and `none` when the failure is not reported (an
+agent that no longer exists, a connection that names none): an alert on `invalid_config` must not fire on a dismissal
+that raced a redial.
+
+`handleAgentConnection` in `server.ts` owns a session's metrics and its log identity, because the proxy core has no
+OTLP instruments. One session is one dial, so a bridge that redials after `endpoint_lost` makes a new session, and the
+counts are of sessions, not of agents. `otp_agent_session_starts_total` (`fan_in`, `encoding`) and
+`otp_agent_sessions_active` move when the upgrade is accepted; `otp_agent_dial_duration_seconds` is recorded on the
+`active` lifecycle event only, since a failed dial ends at the timeout or the refusal and would only measure those;
+`otp_agent_session_ends_total` (`cause`) and `otp_agent_session_duration_seconds` on `closed`. The proxy gives the cause
+with `closed`: `AgentCloseCause` in `agentproxy.ts`, set by `closeFor` at each place the session decides to close, and
+`host_closed` when `close()` is called from outside (shutdown). A session that is already closed keeps its first cause.
+The gauge is right only if every start gets its `closed`, so nothing in the proxy's constructor may close the session
+before the host has set its handlers: the dial and an encoder that cannot be created are both deferred to a microtask
+for that, and `server.ts` counts the start after the constructor returns.
+The set is a metric label: add a member only for a cause an operator would act on differently.
+`otp_agent_upgrade_rejections_total` (`reason`) counts the upgrades refused with an HTTP error before any session;
+the bridge retries those, so it counts tries. Its `dial_config_unavailable` is every `unavailable` answer of
+`fetchDialConfig`: an API that cannot be reached, a status other than 2xx, a room the shard reached does not know, a
+body without JSON or without `endpoint.url`.
+
+`server.ts` makes the session id and passes it to the proxy (`sessionId` option), which sends it in `info`. Every line
+the session writes, the proxy's and the mixer's included (they log through the runtime's logger, which `server.ts`
+replaces for the session), goes through `agentSessionLogger` (`agent/sessionLogger.ts`), which puts
+`[<agent id> <first 8 characters of the session id>]` before it: one container serves several sessions, and without the
+prefix their lines cannot be told apart. Not prefixed: the `ProvisioningClient`'s lines about the session's status
+reports (one client for the process; they name the agent and the conference) and the lines before the upgrade is
+accepted, when there is no session yet. The opening line (`New /agent connection: session=... meeting=...`) is the only
+one with the whole session id and the meeting id, which is the id the bridge and the meeting server log under. Each
+lifecycle state and the close (`session closed: cause=... duration=...`) are one info line each. The agent id and the
+meeting id come from the dial URL, so `logSafeId` cleans and cuts them before they reach a line.
 
 A socket close the proxy did not start is one log line with the close code, the reason (the peer's string, quoted so it
 cannot split the line) and `wasClean`: `agent: endpoint WebSocket closed: ...` at warn, because the bridge leg then closes

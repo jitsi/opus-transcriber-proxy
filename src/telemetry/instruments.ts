@@ -32,6 +32,7 @@ interface Instruments {
 	sessionsDetached: UpDownCounter;
 	backendConnectionsActive: UpDownCounter;
 	participantsActive: UpDownCounter;
+	agentSessionsActive: UpDownCounter;
 	dispatcherQueueDepth: ObservableGauge;
 
 	// Counters (monotonic)
@@ -44,7 +45,10 @@ interface Instruments {
 	backendErrorsTotal: Counter;
 	backendHandshakeFailuresTotal: Counter;
 	translationPacedFramesDroppedTotal: Counter;
+	agentUpgradeRejectionsTotal: Counter;
 	agentDialFailuresTotal: Counter;
+	agentSessionStartsTotal: Counter;
+	agentSessionEndsTotal: Counter;
 	agentStatusReportsGivenUpTotal: Counter;
 	agentMixEventsTotal: Counter;
 	transcriptionsReceivedTotal: Counter;
@@ -55,6 +59,8 @@ interface Instruments {
 	backendConnectionDurationSeconds: Histogram;
 	transcriptionLatencySeconds: Histogram;
 	sessionDurationSeconds: Histogram;
+	agentDialDurationSeconds: Histogram;
+	agentSessionDurationSeconds: Histogram;
 }
 
 function createInstruments(): Instruments {
@@ -80,6 +86,12 @@ function createInstruments(): Instruments {
 		participantsActive: meter.createUpDownCounter('otp_participants_active', {
 			description: 'Active participant tags',
 			unit: '{participants}',
+		}),
+
+		// One /agent session is one dial: a redial after a lost endpoint is a new session.
+		agentSessionsActive: meter.createUpDownCounter('otp_agent_sessions_active', {
+			description: 'Open /agent sessions',
+			unit: '{sessions}',
 		}),
 
 		// Observable gauge for dispatcher queue (read from external state)
@@ -143,10 +155,31 @@ function createInstruments(): Instruments {
 			unit: '{frames}',
 		}),
 
-		// Labels: reason (config | ssrf). Permanent failures only: the bridge is told not to redial.
+		// Labels: reason (disabled | unauthorized | no_secret | dial_config_unavailable). The bridge retries a refused
+		// upgrade, so each try counts; dial_config_unavailable is the provisioning API unreachable, or answering
+		// with no dial config the relay can use.
+		agentUpgradeRejectionsTotal: meter.createCounter('otp_agent_upgrade_rejections_total', {
+			description: '/agent upgrades refused with an HTTP error, before any session',
+			unit: '{upgrades}',
+		}),
+
+		// Labels: reason (config | ssrf), code (the failure code the agent is reported with; none when the failure
+		// is not reported). Permanent failures only: the bridge is told not to redial.
 		agentDialFailuresTotal: meter.createCounter('otp_agent_dial_failures_total', {
 			description: '/agent connections failed permanently before dialing (bad or unsupported dial config, SSRF guard)',
 			unit: '{connections}',
+		}),
+
+		// Labels: fan_in, encoding.
+		agentSessionStartsTotal: meter.createCounter('otp_agent_session_starts_total', {
+			description: '/agent sessions started (the upgrade was accepted)',
+			unit: '{sessions}',
+		}),
+
+		// Labels: cause (AgentCloseCause in agentproxy.ts).
+		agentSessionEndsTotal: meter.createCounter('otp_agent_session_ends_total', {
+			description: '/agent sessions ended, by why',
+			unit: '{sessions}',
 		}),
 
 		// Labels: state. A report that gave up leaves the agent in a wrong state at the provisioning API.
@@ -200,6 +233,23 @@ function createInstruments(): Instruments {
 			unit: 's',
 			advice: {
 				explicitBucketBoundaries: [60, 300, 600, 1800, 3600, 7200],
+			},
+		}),
+
+		// Successful dials only: a failed one ends at the dial timeout or at the endpoint's refusal.
+		agentDialDurationSeconds: meter.createHistogram('otp_agent_dial_duration_seconds', {
+			description: 'Time for the customer endpoint of an /agent session to open',
+			unit: 's',
+			advice: {
+				explicitBucketBoundaries: [0.1, 0.25, 0.5, 1, 2.5, 5, 10],
+			},
+		}),
+
+		agentSessionDurationSeconds: meter.createHistogram('otp_agent_session_duration_seconds', {
+			description: 'Lifetime of an /agent session, from the accepted upgrade to its close',
+			unit: 's',
+			advice: {
+				explicitBucketBoundaries: [1, 10, 60, 300, 600, 1800, 3600, 7200],
 			},
 		}),
 	};

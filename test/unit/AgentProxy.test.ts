@@ -1315,7 +1315,9 @@ describe('AgentProxy', () => {
 				decoder.ready = Promise.reject(new Error('no wasm'));
 				const proxy = await openMix();
 				const errors = vi.fn();
+				const closed = vi.fn();
 				proxy.on('error', errors);
+				proxy.on('closed', closed);
 				for (const tag of ['u1-a0', 'u2-a0', 'u3-a0']) {
 					bridgeWs.receive(media(tag, 0));
 					await settle();
@@ -1323,6 +1325,7 @@ describe('AgentProxy', () => {
 				expect(errors).toHaveBeenCalledWith('mix: no Opus decoder initialises');
 				expect(bridgeWs.closed).toBe(true);
 				expect(endpointWs.closed).toBe(true);
+				expect(closed.mock.calls).toEqual([['internal_error']]);
 			});
 		});
 	});
@@ -1371,6 +1374,154 @@ describe('AgentProxy', () => {
 		const marks = endpointWs.sentJson().filter((m) => m.event === 'mark');
 		expect(marks.length).toBe(1);
 		expect(marks[0].mark.name).toBe('checkpoint-1');
+	});
+
+	describe('the cause given with closed', () => {
+		/** A proxy whose `closed` is observed, with the customer socket open unless `open` is false. */
+		async function observedProxy(extra: Record<string, unknown> = {}, open = true) {
+			const proxy = createProxy(extra);
+			const closed = vi.fn();
+			proxy.on('closed', closed);
+			proxy.on('error', () => undefined);
+			await settle();
+			if (open) {
+				endpointWs.fire('open', {});
+				bridgeWs.receive({ event: 'sources', exports: [], requests: ['agent1-a0'] });
+				await settle();
+			}
+			return { proxy, closed };
+		}
+
+		it('is bridge_closed when the bridge leaves', async () => {
+			const { closed } = await observedProxy();
+
+			bridgeWs.fire('close', {});
+
+			expect(closed.mock.calls).toEqual([['bridge_closed']]);
+		});
+
+		it('is agent_ended on the end of the agent', async () => {
+			const { closed } = await observedProxy();
+
+			endpointWs.receive({ event: 'end' });
+
+			expect(closed.mock.calls).toEqual([['agent_ended']]);
+		});
+
+		it('is dial_failed when the customer endpoint does not open', async () => {
+			const { closed } = await observedProxy({}, false);
+
+			endpointWs.fire('error', { message: 'connect ECONNREFUSED 203.0.113.7:443' });
+			endpointWs.fire('close', {});
+
+			expect(closed.mock.calls).toEqual([['dial_failed']]);
+		});
+
+		it('is dial_failed when the customer endpoint closes before it opened', async () => {
+			const { closed } = await observedProxy({}, false);
+
+			endpointWs.fire('close', { code: 1006, reason: '', wasClean: false });
+
+			expect(closed.mock.calls).toEqual([['dial_failed']]);
+		});
+
+		it('is dial_failed when the socket to the customer endpoint cannot be made', async () => {
+			const { closed } = await observedProxy(
+				{
+					createEndpointWebSocket: () => {
+						throw new Error('Invalid URL');
+					},
+				},
+				false,
+			);
+
+			expect(closed.mock.calls).toEqual([['dial_failed']]);
+		});
+
+		it('is endpoint_lost when the customer socket closes after it opened', async () => {
+			const { closed } = await observedProxy();
+
+			endpointWs.fire('close', { code: 1006, reason: '', wasClean: false });
+
+			expect(closed.mock.calls).toEqual([['endpoint_lost']]);
+		});
+
+		it('is endpoint_lost when the customer socket fails after it opened', async () => {
+			const { closed } = await observedProxy();
+
+			endpointWs.fire('error', { message: 'read ECONNRESET' });
+			endpointWs.fire('close', { code: 1006, reason: '', wasClean: false });
+
+			expect(closed.mock.calls).toEqual([['endpoint_lost']]);
+		});
+
+		it('is protocol_violation when the agent breaks the media contract', async () => {
+			const { closed } = await observedProxy({ encoding: 'audio/opus' });
+
+			// A 60 ms packet where the contract asks for 20 ms.
+			endpointWs.receive({ event: 'media', media: { payload: Buffer.from([0x58, 1, 2, 3]).toString('base64') } });
+
+			expect(closed.mock.calls).toEqual([['protocol_violation']]);
+		});
+
+		it('is internal_error when the encoder of the return path does not initialise', async () => {
+			encoder.ready = Promise.reject(new Error('wasm did not load'));
+
+			const { closed } = await observedProxy({}, false);
+			await settle();
+
+			expect(closed.mock.calls).toEqual([['internal_error']]);
+		});
+
+		it('is internal_error, given once the host has set its handlers, when the encoder cannot be created', async () => {
+			runtime.createOpusEncoder.mockImplementation(() => {
+				throw new Error('no codec');
+			});
+			const proxy = createProxy();
+			const closed = vi.fn();
+			const errors = vi.fn();
+			// As the host does: after the constructor returns.
+			proxy.on('closed', closed);
+			proxy.on('error', errors);
+
+			await settle();
+
+			expect(errors.mock.calls).toEqual([['Opus encoder creation failed']]);
+			expect(closed.mock.calls).toEqual([['internal_error']]);
+			expect(bridgeWs.closed).toBe(true);
+		});
+
+		it('is host_closed when the host closes the session', async () => {
+			const { proxy, closed } = await observedProxy();
+
+			proxy.close();
+
+			expect(closed.mock.calls).toEqual([['host_closed']]);
+		});
+
+		it('keeps the first cause when the other leg closes afterwards', async () => {
+			const { closed } = await observedProxy();
+
+			endpointWs.receive({ event: 'end' });
+			bridgeWs.fire('close', {});
+
+			expect(closed.mock.calls).toEqual([['agent_ended']]);
+		});
+	});
+
+	it('announces the session id the host gave it, and makes one when it gave none', async () => {
+		createProxy({ sessionId: 'host-session-1' });
+		await settle();
+		endpointWs.fire('open', {});
+
+		expect(endpointWs.sentJson().find((m) => m.event === 'info').sessionId).toBe('host-session-1');
+
+		endpointWs = new MockWebSocket();
+		createProxy();
+		await settle();
+		endpointWs.fire('open', {});
+
+		expect(endpointWs.sentJson().find((m) => m.event === 'info').sessionId).toMatch(/^[0-9a-f-]{36}$/);
 	});
 
 	it('closes the bridge socket when the endpoint leg fails', async () => {
