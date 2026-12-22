@@ -158,7 +158,8 @@ src/
 ├── MediaPacer.ts              # Releases synthetic audio at real time + a lead (translate return path and /agent)
 ├── agentproxy.ts              # /agent: relays a conference's audio to a customer voice agent and back
 ├── agent/
-│   ├── ProvisioningClient.ts  # Fetches an agent's dial config and reports its lifecycle to the provisioning API
+│   ├── ProvisioningClient.ts  # Fetches an agent's dial config, reports its lifecycle and carries its chat to and from the provisioning API
+│   ├── chatStream.ts          # Holds an agent's chat stream open: parses the events, resumes a stream that dropped
 │   ├── dial.ts                # Dial config -> what to dial, or why not (transient / permanent)
 │   ├── endpointGuard.ts       # Refuses customer endpoints on private or internal addresses, denied hosts and ports not allowed
 │   ├── endpointSocket.ts      # Opens the socket to a customer endpoint, with one deadline for the whole handshake

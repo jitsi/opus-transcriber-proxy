@@ -500,6 +500,9 @@ export const WORKER_VARS = {
 	AGENT_SHARED_SECRET: { container: IF_SET },
 	AGENT_ALLOW_UNAUTHENTICATED: { container: IF_SET },
 	AGENT_PACE_LEAD_MS: tunable(int(0)),
+	// What an agent invited with chat may write to the room: the longest text in UTF-8 bytes, and messages a minute.
+	AGENT_CHAT_MAX_LENGTH: tunable(int(1, 65536)),
+	AGENT_CHAT_MAX_PER_MINUTE: tunable(int(1, 600)),
 	// The `mix` fan-in's options (src/agent/mixConfig.ts holds the same names and ranges; a test checks that
 	// the two agree). Each is the deployment's value for one option, which an agent's dial config overrides.
 	// The container reads them at start, so an override reaches the containers started after it.

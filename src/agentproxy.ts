@@ -21,11 +21,13 @@ import { AgentFanIn, defaultAgentFanIn } from './agent/fanIn';
 import { AgentMixer } from './agent/mix/Mixer';
 import { describeMixConfig, ResolvedMixConfig, resolveMixConfig } from './agent/mixConfig';
 import { AgentEncoding, opusPacketDurationMs } from './agent/mediaFormat';
-import type { AgentFailureCode } from './agent/ProvisioningClient';
+import type { AgentChatMessage } from './agent/chatStream';
+import type { AgentFailureCode, ChatPostResult } from './agent/ProvisioningClient';
 import { computeAudioLevel } from './OpusEncoder/audioLevel';
 import { RtpTimestamper, RTP_CLOCK_RATE, FRAME_DURATION_MS } from './RtpTimestamper';
 import { bytesToBase64, base64ToBytes } from './translate/base64';
 import { Emitter } from './translate/emitter';
+import { unrefTimer } from './translate/timers';
 import { ChunkOrder } from './translate/chunkOrder';
 import { wireInteger } from './translate/wireInteger';
 import type { IOpusDecoder } from './OpusDecoder/opusTypes';
@@ -52,7 +54,7 @@ const OPUS_SILENCE_LEVEL = 95;
 
 // Wire-protocol identity in `info`; bump major only on a breaking change (see AGENT_PROTOCOL.md).
 export const AGENT_PROTOCOL = 'jitsi-agent-media';
-export const AGENT_PROTOCOL_VERSION = '1.2';
+export const AGENT_PROTOCOL_VERSION = '1.3';
 /** The one tag the `mix` fan-in's audio arrives on. A participant source is `<endpointId>-a<n>`, so it cannot collide. */
 export const AGENT_MIX_TAG = 'mix';
 /** A change of the mixed set is logged at most this often; the changes in between are counted. */
@@ -91,6 +93,40 @@ interface AgentReturnFrame {
 /** WebSocket close code towards the agent when it broke the media contract. */
 const CLOSE_CODE_POLICY_VIOLATION = 1008;
 
+const DEFAULT_CHAT_MAX_TEXT_BYTES = 4096;
+const DEFAULT_CHAT_MAX_POSTS_PER_MINUTE = 20;
+const CHAT_RATE_WINDOW_MS = 60_000;
+/** The agent's chat messages go to the meeting one at a time, in the order written; this many may be unanswered. */
+const MAX_CHAT_POSTS_WAITING = 16;
+/** The longest the `ended` report waits for chat that the agent wrote before its `end`. */
+const CHAT_END_WAIT_MS = 10_000;
+/** The longest id of the message an agent answers, in UTF-8 bytes, as the meeting takes it. */
+const MAX_CHAT_MESSAGE_ID_BYTES = 128;
+const utf8 = new TextEncoder();
+
+/** What became of a chat message, for counting (`chatEvent`). */
+export type AgentChatEvent =
+	| 'delivered'
+	| 'posted'
+	| 'dropped_off'
+	| 'dropped_invalid'
+	| 'dropped_rate_limited'
+	| 'dropped_backlog'
+	| 'dropped_refused'
+	| 'dropped_failed';
+
+/** The room's chat for an agent invited with it: the host reads the meeting's chat and writes to it. */
+export interface AgentChatOptions {
+	/** Starts the room's chat for the session. Called once, when the agent's socket opens. */
+	open(onMessage: (message: AgentChatMessage) => void): { close(): void };
+	/** Writes to the room's chat as the agent. One attempt: it is never repeated here. */
+	post(text: string, inReplyTo?: string): Promise<ChatPostResult>;
+	/** The longest text the agent may write, in UTF-8 bytes. Default 4096. */
+	maxTextBytes?: number;
+	/** How many messages the agent may write a minute. Default 20. */
+	maxPostsPerMinute?: number;
+}
+
 export interface AgentProxyOptions {
 	/** The customer's WebSocket endpoint to dial out to. */
 	endpointUrl: string;
@@ -114,6 +150,8 @@ export interface AgentProxyOptions {
 	fanIn?: AgentFanIn;
 	/** The `mix` fan-in's options in effect (see `agent/mixConfig.ts`). Default: every option at its default. */
 	mix?: ResolvedMixConfig;
+	/** Set for an agent invited with chat. Unset, `info` has no `chat` and what the agent writes is dropped. */
+	chat?: AgentChatOptions;
 }
 
 /** Per-participant-source state: decodes the bridge's Opus into PCM for the customer leg. */
@@ -170,6 +208,9 @@ interface PendingEndpointMessage {
  *  - With `audio/opus` neither direction is transcoded: participant packets go out as exported, and the
  *    agent's 20 ms packets are paced and returned as sent. Only the agent's single stream is decoded,
  *    for the audio level the bridge's speaker detection needs.
+ *  - Chat, for an agent invited with it: each message of the room's public chat that the meeting passes on goes
+ *    to the customer as a `chat` event, and a `chat` event from the customer is written to the room. Neither
+ *    waits for audio: a message is not paced, and `clear` drops none.
  *  - The bridge's `speakers` events (exported sources in recent-speaker order, the dominant speaker first)
  *    are passed on to the customer. With the `dominant` fan-in only the first listed source's audio is
  *    forwarded, so the agent hears one speaker at a time without measuring levels itself. With the `mix` fan-in
@@ -260,6 +301,19 @@ export class AgentProxy extends Emitter {
 	private talkBytes = 0;
 	private talkTimeout?: ReturnType<typeof setTimeout>;
 	private readonly talkSilenceTimeoutMs: number;
+
+	/** The room's chat, from the customer socket's open to the session's close. */
+	private chatHandle?: { close(): void };
+	/** The agent's chat messages on their way to the meeting, one after the other. It never rejects. */
+	private chatPosts: Promise<void> = Promise.resolve();
+	/** How many of them are unanswered: the one in flight and those behind it. */
+	private chatPostsWaiting = 0;
+	private chatWindowStart = -Infinity;
+	private chatWindowPosts = 0;
+	private warnedChatRate = false;
+	private warnedChatBacklog = false;
+	private saidChatOff = false;
+	private saidChatInvalid = false;
 
 	private isClosed = false;
 
@@ -370,6 +424,13 @@ export class AgentProxy extends Emitter {
 		this.sources.clear();
 		this.encoder?.free();
 		this.levelDecoder?.free();
+		const chatHandle = this.chatHandle;
+		this.chatHandle = undefined;
+		try {
+			chatHandle?.close();
+		} catch (error) {
+			this.runtime.logger.warn(`agent: closing the chat failed: ${error instanceof Error ? error.name : typeof error}`);
+		}
 		try {
 			this.endpointWs?.close(this.endpointClose?.code, this.endpointClose?.reason);
 		} catch {
@@ -723,6 +784,7 @@ export class AgentProxy extends Emitter {
 					endpointWs.send(message.serialized);
 				}
 				this.emit('lifecycle', { state: 'active' });
+				this.openChat();
 			});
 			endpointWs.addEventListener('message', (event) => this.handleEndpointMessage(event.data));
 			endpointWs.addEventListener('error', (event) => {
@@ -765,6 +827,7 @@ export class AgentProxy extends Emitter {
 				mediaFormat: { ...this.mediaFormat },
 				fanIn: this.fanIn,
 				...(this.mixConfig ? { mix: { ...this.mixConfig.config } } : {}),
+				...(this.options.chat ? { chat: true } : {}),
 				sessionId: this.sessionId,
 				...(this.options.agentId !== undefined ? { agentId: this.options.agentId } : {}),
 				...(this.options.conference !== undefined ? { conference: this.options.conference } : {}),
@@ -881,16 +944,139 @@ export class AgentProxy extends Emitter {
 				this.sendToEndpoint(pong);
 				break;
 			}
+			case 'chat':
+				this.handleAgentChat(message.chat);
+				break;
 			case 'end':
 				this.runtime.logger.info('agent: end (agent-initiated teardown)');
 				this.close(CLOSE_CODE_AGENT_ENDED, 'agent ended');
-				this.reportTerminal('ended', 'agent ended');
+				if (this.chatPostsWaiting > 0) {
+					// What the agent wrote before it left goes first: the meeting takes nothing from an agent that ended.
+					// Not for long: a meeting that is slow to answer must still learn that the agent is gone.
+					const timer = setTimeout(() => this.reportTerminal('ended', 'agent ended'), CHAT_END_WAIT_MS);
+					unrefTimer(timer);
+					const report = () => {
+						clearTimeout(timer);
+						this.reportTerminal('ended', 'agent ended');
+					};
+					void this.chatPosts.then(report, report);
+				} else {
+					this.reportTerminal('ended', 'agent ended');
+				}
 				break;
 			case 'pong':
 			case 'info':
 				break;
 			default:
 				break;
+		}
+	}
+
+	// --------------------------------------------------------------------- chat
+
+	private openChat(): void {
+		const chat = this.options.chat;
+		if (!chat || this.isClosed) {
+			return;
+		}
+		try {
+			this.chatHandle = chat.open((message) => this.deliverChat(message));
+		} catch (error) {
+			// What was thrown may quote a message: only its name is logged.
+			this.runtime.logger.error(`agent: the room's chat could not be opened: ${error instanceof Error ? error.name : typeof error}`);
+		}
+	}
+
+	private deliverChat(message: AgentChatMessage): void {
+		if (this.isClosed) {
+			return;
+		}
+		const { id, text, from, mentionsAgent, timestamp } = message;
+		this.sendToEndpoint({
+			event: 'chat',
+			chat: {
+				...(id !== undefined ? { id } : {}),
+				text,
+				from: { id: from.id, ...(from.displayName !== undefined ? { displayName: from.displayName } : {}) },
+				mentionsAgent,
+				timestamp,
+			},
+		});
+		this.emit('chatEvent', 'delivered');
+	}
+
+	/** A message the agent wrote for the room's chat. Its text never reaches the log: a line carries a length, a status or a count. */
+	private handleAgentChat(chat: unknown): void {
+		const options = this.options.chat;
+		if (!options) {
+			if (!this.saidChatOff) {
+				this.saidChatOff = true;
+				this.runtime.logger.info('agent: chat is not on for this agent; dropping what it writes (said once)');
+			}
+			this.emit('chatEvent', 'dropped_off');
+			return;
+		}
+		const { text, inReplyTo } = (chat !== null && typeof chat === 'object' ? chat : {}) as { text?: unknown; inReplyTo?: unknown };
+		const invalid = invalidChat(text, inReplyTo, options.maxTextBytes ?? DEFAULT_CHAT_MAX_TEXT_BYTES);
+		if (invalid !== undefined) {
+			// An agent can send as many of these as it likes: one line a session, the rest at debug.
+			this.runtime.logger[this.saidChatInvalid ? 'debug' : 'info'](`agent: dropped a chat message: ${invalid}`);
+			this.saidChatInvalid = true;
+			this.emit('chatEvent', 'dropped_invalid');
+			return;
+		}
+		const now = Date.now();
+		if (now - this.chatWindowStart >= CHAT_RATE_WINDOW_MS) {
+			this.chatWindowStart = now;
+			this.chatWindowPosts = 0;
+			this.warnedChatRate = false;
+		}
+		const maxPosts = options.maxPostsPerMinute ?? DEFAULT_CHAT_MAX_POSTS_PER_MINUTE;
+		if (this.chatWindowPosts >= maxPosts) {
+			if (!this.warnedChatRate) {
+				this.warnedChatRate = true;
+				this.runtime.logger.warn(`agent: more than ${maxPosts} chat messages in a minute; dropping the rest of this minute's`);
+			}
+			this.emit('chatEvent', 'dropped_rate_limited');
+			return;
+		}
+		if (this.chatPostsWaiting >= MAX_CHAT_POSTS_WAITING) {
+			if (!this.warnedChatBacklog) {
+				this.warnedChatBacklog = true;
+				this.runtime.logger.warn(`agent: ${MAX_CHAT_POSTS_WAITING} chat messages wait for the meeting; dropping what comes on top (said once)`);
+			}
+			this.emit('chatEvent', 'dropped_backlog');
+			return;
+		}
+		this.chatWindowPosts++;
+		this.chatPostsWaiting++;
+		const post = () => this.postChat(options, text as string, typeof inReplyTo === 'string' ? inReplyTo : undefined);
+		// On both paths, so that one post that failed in an unforeseen way does not stop those behind it.
+		this.chatPosts = this.chatPosts.then(post, post);
+	}
+
+	/** Writes one message to the room and counts the meeting's answer. After the session closed the answer is only counted. */
+	private async postChat(options: AgentChatOptions, text: string, inReplyTo?: string): Promise<void> {
+		let result: ChatPostResult;
+		try {
+			result = await options.post(text, inReplyTo);
+		} catch (error) {
+			// What was thrown may quote the text: only its name is kept.
+			result = { status: 'failed', reason: error instanceof Error ? error.name : 'the post was rejected' };
+		}
+		this.chatPostsWaiting--;
+		if (result.status === 'posted') {
+			this.emit('chatEvent', 'posted');
+		} else if (result.status === 'refused') {
+			if (!this.isClosed) {
+				this.runtime.logger.info(`agent: the meeting did not take a chat message: HTTP ${result.httpStatus}`);
+			}
+			this.emit('chatEvent', 'dropped_refused');
+		} else {
+			if (!this.isClosed) {
+				this.runtime.logger.warn(`agent: a chat message did not reach the meeting: ${result.reason}`);
+			}
+			this.emit('chatEvent', 'dropped_failed');
 		}
 	}
 
@@ -1155,4 +1341,31 @@ export class AgentProxy extends Emitter {
 			sequenceNumber: this.envelopeSequenceNumber++,
 		});
 	}
+}
+
+/** Why a chat message from the agent cannot be written to the room, or undefined when it can. Never quotes it. */
+function invalidChat(text: unknown, inReplyTo: unknown, maxTextBytes: number): string | undefined {
+	if (typeof text !== 'string') {
+		return 'no text';
+	}
+	if (text.trim() === '') {
+		return 'the text is empty';
+	}
+	const bytes = utf8.encode(text).length;
+	if (bytes > maxTextBytes) {
+		return `the text is ${bytes} bytes, more than ${maxTextBytes}`;
+	}
+	// A null is taken as no answer: some serialisers write one for a field that is not set.
+	if (inReplyTo === undefined || inReplyTo === null) {
+		return undefined;
+	}
+	if (
+		typeof inReplyTo !== 'string' ||
+		inReplyTo === '' ||
+		utf8.encode(inReplyTo).length > MAX_CHAT_MESSAGE_ID_BYTES ||
+		/[\u0000-\u001f\u007f]/.test(inReplyTo)
+	) {
+		return 'inReplyTo is not a message id';
+	}
+	return undefined;
 }

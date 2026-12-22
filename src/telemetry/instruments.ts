@@ -47,6 +47,7 @@ interface Instruments {
 	agentDialFailuresTotal: Counter;
 	agentStatusReportsGivenUpTotal: Counter;
 	agentMixEventsTotal: Counter;
+	agentChatEventsTotal: Counter;
 	transcriptionsReceivedTotal: Counter;
 	transcriptionsDeliveredTotal: Counter;
 	dispatcherMessagesSentTotal: Counter;
@@ -160,6 +161,14 @@ function createInstruments(): Instruments {
 		agentMixEventsTotal: meter.createCounter('otp_agent_mix_events_total', {
 			description:
 				'What the mix fan-in of /agent did: packets in and frames out, and what went wrong with them (late, out of order, dropped, not decoded, concealed, limited, capped, failed, skipped)',
+			unit: '{events}',
+		}),
+
+		// Labels: event. What AgentProxy says of a message (delivered, posted, dropped_*: `AgentChatEvent`) and what
+		// the chat stream says of itself (stream_*: `ChatStreamEvent`).
+		agentChatEventsTotal: meter.createCounter('otp_agent_chat_events_total', {
+			description:
+				'Chat of /agent sessions: messages delivered to the agent and posted for it, what was dropped and why, and the openings, drops and ends of the chat stream',
 			unit: '{events}',
 		}),
 

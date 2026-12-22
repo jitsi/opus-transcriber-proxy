@@ -98,13 +98,14 @@ Request:
 | `mediaFormat.encoding` | string | no | Audio on the agent's media socket: `audio/l16` (PCM16 24 kHz, default) or `audio/opus` (relayed without transcoding; see the media contract's **Opus** section). Other `mediaFormat` fields are rejected in v1. |
 | `fanIn` | string | no | Which participants' audio the agent hears: `mix` (one stream, the sum of the participants; needs `audio/l16`, and the default with it), `per-source` (every participant as its own stream; the default with `audio/opus`) or `dominant` (only the dominant speaker's, as the bridge ranks them). A control plane from before `mix` was the default gives `per-source` to an invite that names none. See the media contract's **Multi-speaker** section. |
 | `mix` | object | no | Options of the `mix` fan-in, each optional: `{ "bufferMs": 60, "continuous": false, ... }` (the media contract's **Mix options** lists them). The control plane checks only the shape (a flat object of numbers, booleans and strings); the media relay checks the values when it dials, and reports the agent `failed` with the field's name if one is not usable. What is left out takes the deployment's value. With any other `fanIn` the shape is still checked (a `400` if it is wrong) and the options are then not kept. |
+| `chat` | boolean | no | `true` gives the agent the room's public chat and lets it write to it, both on its media socket (the media contract's `chat` events, v1.3). A deployment turns chat on (`voice_agent_chat_enabled` on the component, off by default); where it is off, an invite with `chat: true` is a `400`. |
 
 Response `200`:
 ```json
 { "agentId": "agent-support", "sourceName": "agent-support-a0" }
 ```
 
-Errors: `400` (invalid displayName / agentId / customParameters / mediaFormat / fanIn / mix, `fanIn: "mix"` with `audio/opus`, missing or non-`wss` endpoint),
+Errors: `400` (invalid displayName / agentId / customParameters / mediaFormat / fanIn / mix / chat, `fanIn: "mix"` with `audio/opus`, `chat: true` where chat is off, missing or non-`wss` endpoint),
 `401`/`403`, `404` (room not found), `409` (per-room agent cap reached, `agentId` conflict, or end-to-end
 encryption is on in the meeting: `{ "error": "End-to-end encryption is on in this meeting" }`; the agent's media goes
 through the bridge, which cannot decrypt it).
@@ -128,6 +129,7 @@ Response `200`:
   "agent-support": { "displayName": "Support Bot", "sourceName": "agent-support-a0", "state": "active" }
 } }
 ```
+An agent invited with chat also has `"chat": true`.
 
 ### `GET <base>/get?conference=<id>&agentId=<id>`  *(v1 addition)*
 
@@ -172,10 +174,29 @@ which reporters take as done.
 
 The dial config never travels through room metadata, jicofo or the bridge. The connect jicofo sends carries only
 `conference` and `agentId`; when the bridge connects, the media relay fetches the agent's dial config from a second
-**internal** route, `GET <base>/dial?conference=<id>&agentId=<id>` → `{ agentId, conference, endpoint, customParameters, mediaFormat, fanIn, mix }`. A dial config the relay cannot act on (an unsupported `mediaFormat` or `fanIn`, a `mix` option it cannot use, a non-`wss` or private endpoint, an endpoint URL with credentials, a port or host the deployment does not dial) is reported as `failed` once, with the reason, and the bridge stops redialing; an answer that is not a dial config at all
+**internal** route, `GET <base>/dial?conference=<id>&agentId=<id>` → `{ agentId, conference, endpoint, customParameters, mediaFormat, fanIn, mix, chat }` (`chat: true` only for an agent invited with it). A dial config the relay cannot act on (an unsupported `mediaFormat` or `fanIn`, a `mix` option it cannot use, a non-`wss` or private endpoint, an endpoint URL with credentials, a port or host the deployment does not dial) is reported as `failed` once, with the reason, and the bridge stops redialing; an answer that is not a dial config at all
 (not JSON, no `endpoint.url`) counts as the API being unavailable, and the bridge retries (`404` once the agent is gone), authenticated like `status`. Its `conference` is the public room name, which the relay
 passes to the agent in the media `info`; the internal identifiers on the dial URL never reach the agent. On JaaS the
 gateway serves it from its own store.
+
+For an agent invited with chat the relay uses two more **internal** routes. Both take only the relay's own shared
+secret, the one it presents on `dial` (`voice_agent_dial_secret`, or the status secret while no dial secret is set):
+ASAP is not accepted, so a provisioning token cannot write to a room as an agent.
+
+- `GET <base>/chat?conference=<id>&agentId=<id>` is the agent's chat as a `text/event-stream`, which the relay holds
+  open while the agent's media socket is open. It carries one `chat` event per message the agent may read, with the
+  data `{ id?, text, from: { id, displayName? }, mentionsAgent, timestamp }`, a comment every 15 s as a keepalive, and
+  an `end` event (`{ "reason": "replaced" | "agent_gone" }`) before the server closes a stream for good. Every
+  message has an event id, and a stream reopened with `Last-Event-ID` within 30 s of a drop gets what it missed, the
+  last 32 messages at most. An agent has one stream: a newer one ends the older with `replaced`. `404` for an
+  unknown room or agent, `409` for an agent invited without chat and for one that is not connected (`failed` or
+  `ended`), `503` when the deployment holds its limit of streams.
+- `POST <base>/chat` with `{ conference, agentId, text, inReplyTo? }` writes the text to the room's public chat
+  under the agent's display name and answers `200` `{ agentId, id }` with the new message's id. `400` for a text
+  or an `inReplyTo` it does not take, `404`, `409` (chat is not on for the agent, the agent is not connected,
+  end-to-end encryption is on in the meeting, or a participant has joined under the agent's id) and `429` above
+  the deployment's rate (60 a minute per agent by default). It is not idempotent, so the relay sends each message
+  once and does not retry.
 
 ## Webhooks *(v1 addition)*
 
