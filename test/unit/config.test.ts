@@ -65,6 +65,8 @@ describe('config', () => {
 		delete process.env.AGENT_DENIED_HOSTS;
 		delete process.env.AGENT_ALLOWED_PORTS;
 		delete process.env.AGENT_DIAL_TIMEOUT_MS;
+		delete process.env.AGENT_CHAT_MAX_LENGTH;
+		delete process.env.AGENT_CHAT_MAX_PER_MINUTE;
 	});
 
 	// Restore original env after all tests
@@ -331,6 +333,48 @@ describe('config', () => {
 			const { config, configWarnings } = await import('../../src/config');
 			expect(config.agent.dialTimeoutMs).toBe(2500);
 			expect(configWarnings).toEqual([]);
+		});
+
+		it('lets an agent write 4096 bytes a message and 20 messages a minute to the chat, by default', async () => {
+			const { config, configWarnings } = await import('../../src/config');
+			expect(config.agent.chatMaxLength).toBe(4096);
+			expect(config.agent.chatMaxPerMinute).toBe(20);
+			expect(configWarnings).toEqual([]);
+		});
+
+		it('reads AGENT_CHAT_MAX_LENGTH and AGENT_CHAT_MAX_PER_MINUTE, up to the ends of their ranges', async () => {
+			for (const [length, perMinute] of [[' 1000 ', ' 5 '], ['1', '1'], ['65536', '600']]) {
+				vi.resetModules();
+				process.env.AGENT_CHAT_MAX_LENGTH = length;
+				process.env.AGENT_CHAT_MAX_PER_MINUTE = perMinute;
+				const { config, configWarnings } = await import('../../src/config');
+				expect(config.agent.chatMaxLength).toBe(Number(length));
+				expect(config.agent.chatMaxPerMinute).toBe(Number(perMinute));
+				expect(configWarnings).toEqual([]);
+			}
+		});
+
+		it('uses the default for a chat limit that is not a whole number in its range, and says so', async () => {
+			for (const [name, bad, fallback] of [
+				['AGENT_CHAT_MAX_LENGTH', '0', 4096],
+				['AGENT_CHAT_MAX_LENGTH', '65537', 4096],
+				['AGENT_CHAT_MAX_LENGTH', '4k', 4096],
+				['AGENT_CHAT_MAX_LENGTH', '-1', 4096],
+				['AGENT_CHAT_MAX_PER_MINUTE', '0', 20],
+				['AGENT_CHAT_MAX_PER_MINUTE', '601', 20],
+				['AGENT_CHAT_MAX_PER_MINUTE', '1.5', 20],
+				['AGENT_CHAT_MAX_PER_MINUTE', 'unlimited', 20],
+			] as const) {
+				vi.resetModules();
+				delete process.env.AGENT_CHAT_MAX_LENGTH;
+				delete process.env.AGENT_CHAT_MAX_PER_MINUTE;
+				const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+				process.env[name] = bad;
+				const { config, configWarnings } = await import('../../src/config');
+				expect(name === 'AGENT_CHAT_MAX_LENGTH' ? config.agent.chatMaxLength : config.agent.chatMaxPerMinute, `${name}=${bad}`).toBe(fallback);
+				expect(configWarnings).toEqual([expect.stringContaining(`${name}=${JSON.stringify(bad)} is not a whole number from`)]);
+				warn.mockRestore();
+			}
 		});
 
 		it('uses the default for an AGENT_DIAL_TIMEOUT_MS that is not a whole number above 0, which would time nothing out, and says so', async () => {

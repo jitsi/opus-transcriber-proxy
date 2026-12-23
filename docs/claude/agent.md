@@ -17,9 +17,11 @@ AgentProxy (agentproxy.ts) - one per connection
     ├─ Per participant source: OpusDecoder → PCM16 mono 24 kHz → mediajson `start`/`media`
     │  to the customer (start carries mediaFormat + customParameters from the query params)
     │  (`fanIn: "mix"`: every source → AgentMixer (agent/mix/) → one stream on the tag `mix`)
-    └─ Return path: customer `media` (base64 PCM16 24 kHz) → OpusEncoder (DTX) →
-       MediaPacer (src/MediaPacer.ts) → RtpTimestamper → tagged `media` + talk boundaries
-       to the bridge (the tag is the agent's synthetic source from `sources.requests`)
+    ├─ Return path: customer `media` (base64 PCM16 24 kHz) → OpusEncoder (DTX) →
+    │  MediaPacer (src/MediaPacer.ts) → RtpTimestamper → tagged `media` + talk boundaries
+    │  to the bridge (the tag is the agent's synthetic source from `sources.requests`)
+    └─ Chat, for an agent invited with it: the provisioning API's chat stream (agent/chatStream.ts) →
+       `chat` to the customer, and the customer's `chat` → the provisioning API → the room's chat
 ```
 
 The upgrade is gated by `AGENT_SHARED_SECRET` (the bridge sends it as `X-Agent-Token`); without it `/agent` refuses every
@@ -118,7 +120,7 @@ as a hint in every fan-in. An agent invited with `fanIn: "dominant"` (dial confi
 only the first listed source: `AgentProxy.fansIn` drops the other sources' media (PCM and Opus
 alike), the frames keep their own tags, and the selection is the bridge's, so the relay measures no levels itself. An
 empty order (nobody has spoken) forwards nothing; no order at all (an older bridge) forwards every source with one
-warning. `info.fanIn` announces the policy and the protocol version is `1.2` (additive on `1.0`).
+warning. `info.fanIn` announces the policy. The protocol version is `1.3` (additive on `1.0`).
 
 ## The mix fan-in (`agent/mix/`)
 
@@ -215,6 +217,65 @@ The customer-leg wire contract is **frozen at v1.0** (`jitsi-agent-media`): the 
 ignore unknown events/fields, and the agent may send `end` to request teardown. Full schema and the
 locked design decisions (multi-speaker fan-in, teardown, RTVI) are in `AGENT_PROTOCOL.md`.
 
+## Chat (`agent/chatStream.ts`)
+
+An agent invited with `chat: true` (dial config `chat`) reads the room's public chat and writes to it on its media
+socket: a `chat` event in each direction and `info.chat: true`, protocol `1.3`. The chat never touches the bridge.
+The meeting server (the provisioning API) decides what an agent may read (consent, end-to-end encryption, its own
+rates and length limit) and puts the agent's messages into the room; the relay only carries them:
+
+```
+room chat → meeting server → GET chat (server-sent events, held open) → ChatStream → AgentProxy → `chat` to the agent
+`chat` from the agent → AgentProxy (checks, one at a time) → POST chat → meeting server → room chat
+```
+
+- **`AgentProxy` knows no HTTP.** `AgentProxyOptions.chat` (`AgentChatOptions`) is an `open` that returns a handle
+  and a `post`. `agentChat()` in `server.ts` builds both over `ProvisioningClient.openChatStream` and `postChat`,
+  with the conference and agent id of the dial URL (the internal ids, as for the status reports), and only for a
+  dial config that says `chat: true`, so the dev `?endpoint=` path has no chat.
+- **The stream opens when the agent's socket opens and closes with the session** (`openChat`, after `active` is
+  reported). A session whose dial failed never opens it. An `open` that throws is logged and the session goes on
+  without chat.
+- **`ChatStream` keeps the stream up.** It parses the events, hands each `chat` to `AgentProxy`, and reopens a
+  stream that dropped with the id of the last block it read whole (`Last-Event-ID`), from which the meeting
+  server replays what was missed (the last 32 messages, for 30 s). The delay doubles from 500 ms to 15 s, with up
+  to a fifth of jitter, and starts over once a stream stayed open for 30 s. 45 s without a byte (three missed
+  keepalives) reopens it. An `end` event, a `404` or a `409` is the end for good: the agent, its room or its chat
+  is gone, or a newer session holds the stream (an agent has one stream, and the meeting server ends the older
+  with `replaced`; reopening it would take the stream back from the session that replaced this one). Other
+  answers (401, 429, 5xx) are retried. A block over 64 KiB breaks the stream, which resumes after that block.
+- **Delivery is at most once.** A message from before the stream opened, one past the meeting server's replay
+  buffer or its forward rate, and one sent between two sessions (a bridge redial is a new session, whose stream
+  starts from now) is not delivered. Nothing is delivered twice.
+- **Not paced.** A `chat` to the agent is sent as it arrives. The agent's `chat` never enters the pacer, so
+  `clear` does not drop it.
+- **What the agent writes is checked, then posted one at a time in the order sent** (`handleAgentChat`). The
+  checks, in order: chat is on for the session; the text is not empty and at most `AGENT_CHAT_MAX_LENGTH` bytes,
+  and `inReplyTo` is an id (1 to 128 bytes, no control character; `null` counts as none);
+  `AGENT_CHAT_MAX_PER_MINUTE` messages in a fixed minute, which starts with the first message after the last
+  one ended; at most 16 messages waiting for the meeting server. A message that fails one is dropped and
+  counted, and only a message that passes all four uses the minute's count. A post has one attempt (`postChat`), on
+  a connection of its own (the API can close a connection kept from an earlier request just as the post is written
+  to it, and the post would be lost): no answer, a 5xx or a 429 (the meeting server's own rate, 60 a minute per
+  agent by default) is `failed`, any other answer that is not a 2xx is `refused` (400 for a text it does not take,
+  404 for an agent that is gone, 409 while end-to-end encryption is on, the agent is not connected or a participant
+  holds the agent's id).
+  Neither is tried again: the route is not idempotent, so a retry could write the message twice. The session
+  continues in every case and the agent is told nothing, because the protocol has no result event.
+- **`ended` waits for the chat.** At the agent's `end` the sockets close at once, as before. The `ended` report
+  is held until the messages the agent wrote before it have had their answer, because the meeting server takes
+  no chat from an agent that ended, and for 10 s at most: a meeting server that is slow to answer must still
+  learn that the agent is gone, and it then refuses what is left. With none waiting, the report is sent at once.
+- **Chat text is never logged**, at any level, and is in no error message, reason or metric label: a line
+  carries a size, a status, a count or the name of an error. The first message of a session that is not valid
+  is logged at info with its reason and the later ones at debug, since an agent can send as many as it likes.
+  `from.displayName` is what the sender chose and is not verified; `from.id` is the sender's identity.
+- **Counts**: `otp_agent_chat_events_total` by `event`. From `AgentProxy` (`AgentChatEvent`): `delivered`,
+  `posted`, `dropped_off`, `dropped_invalid`, `dropped_rate_limited`, `dropped_backlog`, `dropped_refused`,
+  `dropped_failed`. From `ChatStream` (`ChatStreamEvent`): `stream_opened`, `stream_dropped` (an open stream
+  dropped), `stream_failed` (an attempt did not open), `stream_ended` (over for good) and
+  `stream_invalid_frame` (a `chat` event that is not a valid message, dropped).
+
 ## Environment variables
 
 - `ENABLE_AGENT` - Enable the /agent voice-agent endpoint (default: **false** — it dials out to arbitrary customer WebSocket endpoints, so enabling is an explicit deployment decision). The CF Worker forwards it and the `AGENT_*` vars below to the container when set
@@ -227,7 +288,9 @@ locked design decisions (multi-speaker fan-in, teardown, RTVI) are in `AGENT_PRO
 - `AGENT_DENIED_HOSTS` - Comma-separated denylist of customer endpoint hosts, in the syntax of `AGENT_ALLOWED_HOSTS` (an entry matches its host and subdomains). A matching host is refused even when the allowlist accepts it, and before any DNS lookup; a hosted deployment lists its own zones here. It compares the name in the URL and not what it resolves to, so it is defense in depth only. Empty = deny none. An entry that is not a host name or address (a wildcard, a URL, a host with a port, an address range) is reported at start and ignored, since it would deny nothing. Environment only, like the two below: no KV override
 - `AGENT_ALLOWED_PORTS` - Comma-separated TCP ports a customer endpoint may use. A URL without a port counts as 443 (80 for `ws://`). Empty = any port. An entry that is not a port from 1 to 65535 is reported at start and ignored, and a value left with no port allows 443 only, so that a typo does not allow every port
 - `AGENT_DIAL_TIMEOUT_MS` - How long (ms) the WebSocket to the customer endpoint has to open, from the dial to the end of the handshake (default: 30000). On expiry the dial fails as for an unreachable endpoint. A value that is not a whole number above 0 is reported at start and the default used
+- `AGENT_CHAT_MAX_LENGTH` - The longest text, in UTF-8 bytes, that an agent invited with chat may write to the room in one message (default: 4096; 1 to 65536). The provisioning API has its own limit (4096 by default) and refuses a longer text, so a higher value here lets nothing more through. A value that is not a whole number in the range is reported at start and the default used. Overridable from KV, as is the next one
+- `AGENT_CHAT_MAX_PER_MINUTE` - How many chat messages an agent may write to the room in a minute, per session (default: 20; 1 to 600). The provisioning API has its own rate per agent (60 by default), so a higher value here is cut there
 - `AGENT_ALLOW_PRIVATE_ENDPOINTS` - Dev/same-host opt-in that skips the private/internal-address SSRF denylist so the agent endpoint may be on localhost or an internal IP (default: false). Removes SSRF protection — never enable where untrusted callers can reach `/agent`
 - `AGENT_ALLOW_ENDPOINT_PARAM` - Honor the dev-only `?endpoint=` query param instead of fetching the dial config from the provisioning API (default: false)
 - `AGENT_PROVISIONING_ROUTING` - `direct` (default: `<url>/<route>`) or `haproxy`: the API sits behind a sharded deployment's HAProxy, reached through its signal-api host; the client puts the tenant before the base path and the room in `?room=`, spelled as jitsi-meet spells its own (decoded, lower-cased, form-encoded: HAProxy compares the bytes), which is what HAProxy picks the shard from; a breakout room's JID cannot be placed this way (warned, routed by its own id). A `404` saying the room is unknown then means the call reached a shard without it: logged with the path, a dial counts as the API being unavailable (the bridge retries) and a status report gives up at once (counted as given up; a meeting that has just ended on the right shard answers the same, so the count is approximate); a conference that cannot be routed at all fails the dial permanently, unreported
-- `AGENT_PROVISIONING_URL` / `AGENT_PROVISIONING_TOKEN` / `AGENT_PROVISIONING_HOST` - Base URL of the provisioning API's internal routes (prosody's `/voice-agent`, or the JaaS gateway), its bearer, and an optional Host header. The gateway fetches each agent's dial config from `GET dial` by `conference` + `agentId` and reports the media leg to `POST status` (`active` on socket open, `failed` on a dial failure, an unusable dial config or a broken media contract, `ended` on the agent's `end`). Unset = only the dev `?endpoint=` path can dial, and agents never advance past jicofo's `connecting`. A value that is not an http(s) URL is dropped with a warning (said again once the server listens) while `ENABLE_AGENT` is on, rather than failing the start
+- `AGENT_PROVISIONING_URL` / `AGENT_PROVISIONING_TOKEN` / `AGENT_PROVISIONING_HOST` - Base URL of the provisioning API's internal routes (prosody's `/voice-agent`, or the JaaS gateway), its bearer, and an optional Host header. The gateway fetches each agent's dial config from `GET dial` by `conference` + `agentId` and reports the media leg to `POST status` (`active` on socket open, `failed` on a dial failure, an unusable dial config or a broken media contract, `ended` on the agent's `end`). For an agent invited with chat it also holds `GET chat` open and writes the agent's messages to `POST chat`. Unset = only the dev `?endpoint=` path can dial, and agents never advance past jicofo's `connecting`. A value that is not an http(s) URL is dropped with a warning (said again once the server listens) while `ENABLE_AGENT` is on, rather than failing the start

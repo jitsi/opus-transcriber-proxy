@@ -44,7 +44,8 @@ describe('buildContainerEnvVars', () => {
 		const unset = buildContainerEnvVars(env());
 		for (const key of ['XAI_ENDPOINTING', 'XAI_STT_URL', 'XAI_STT_ENDPOINTS', 'ENABLE_TEXT_TRANSLATION', 'OPENAI_TRANSLATION_MODEL', 'ENABLE_AGENT',
 			'AGENT_SHARED_SECRET', 'AGENT_PROVISIONING_URL', 'AGENT_PROVISIONING_TOKEN', 'AGENT_PROVISIONING_HOST', 'AGENT_PROVISIONING_ROUTING',
-			'AGENT_ALLOWED_HOSTS', 'AGENT_DENIED_HOSTS', 'AGENT_ALLOWED_PORTS', 'AGENT_DIAL_TIMEOUT_MS']) {
+			'AGENT_ALLOWED_HOSTS', 'AGENT_DENIED_HOSTS', 'AGENT_ALLOWED_PORTS', 'AGENT_DIAL_TIMEOUT_MS', 'AGENT_CHAT_MAX_LENGTH',
+			'AGENT_CHAT_MAX_PER_MINUTE']) {
 			expect(unset).not.toHaveProperty(key);
 		}
 		const set = buildContainerEnvVars(env({
@@ -58,6 +59,8 @@ describe('buildContainerEnvVars', () => {
 			AGENT_DENIED_HOSTS: '.example.net',
 			AGENT_ALLOWED_PORTS: '443,8443',
 			AGENT_DIAL_TIMEOUT_MS: '5000',
+			AGENT_CHAT_MAX_LENGTH: '2000',
+			AGENT_CHAT_MAX_PER_MINUTE: '10',
 		}));
 		expect(set.XAI_ENDPOINTING).toBe('850');
 		expect(set.XAI_STT_ENDPOINTS).toBe('{"eu":"wss://eu-west-1.api.x.ai/v1/stt"}');
@@ -69,6 +72,8 @@ describe('buildContainerEnvVars', () => {
 		expect(set.AGENT_DENIED_HOSTS).toBe('.example.net');
 		expect(set.AGENT_ALLOWED_PORTS).toBe('443,8443');
 		expect(set.AGENT_DIAL_TIMEOUT_MS).toBe('5000');
+		expect(set.AGENT_CHAT_MAX_LENGTH).toBe('2000');
+		expect(set.AGENT_CHAT_MAX_PER_MINUTE).toBe('10');
 	});
 
 	it('forwards "0" for the talk-silence timeout (a non-empty string disables, it must not be dropped)', () => {

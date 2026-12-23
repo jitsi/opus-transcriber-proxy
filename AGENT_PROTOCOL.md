@@ -1,12 +1,13 @@
-# Jitsi Agent Media Protocol — v1.2 (frozen at v1.0, additive since)
+# Jitsi Agent Media Protocol — v1.3 (frozen at v1.0, additive since)
 
-Status: **frozen at v1.0; v1.1 and v1.2 add only optional fields, events and values**. The `/agent` customer leg
+Status: **frozen at v1.0; v1.1 to v1.3 add only optional fields, events and values**. The `/agent` customer leg
 speaks this contract. It is the surface an upstream Pipecat `JitsiFrameSerializer` (and any other
 third-party voice-agent framework) targets, so it must not change in a breaking way once published —
 see **Versioning** below.
 
-`protocol` identifier: `jitsi-agent-media`. Current `version`: `1.2`. v1.1 added `info.fanIn` and the
+`protocol` identifier: `jitsi-agent-media`. Current `version`: `1.3`. v1.1 added `info.fanIn` and the
 `speakers` event; a v1.0 consumer ignores both. v1.2 adds the `mix` fan-in, `info.mix` and `speakers.mixed`.
+v1.3 adds the room's chat for an agent invited with it: `info.chat` and a `chat` event in each direction.
 An invite that names no fan-in gets the mix (it got `per-source` before that became the default): an agent
 that depends on separate streams names `per-source` in its invite.
 
@@ -46,7 +47,7 @@ that depends on separate streams names `per-source` in its invite.
 
 ### `info` (first message)
 ```json
-{ "event": "info", "protocol": "jitsi-agent-media", "version": "1.2",
+{ "event": "info", "protocol": "jitsi-agent-media", "version": "1.3",
   "application": "opus-transcriber-proxy",
   "mediaFormat": { "encoding": "audio/l16", "sampleRate": 24000, "channels": 1 },
   "fanIn": "per-source",
@@ -63,6 +64,7 @@ that depends on separate streams names `per-source` in its invite.
 | `mediaFormat` | object | yes | Default audio format for the connection (per-stream `start` may restate it). |
 | `fanIn` | string | no (v1.1) | Which participants' audio arrives: `mix` (v1.2: one stream, the sum of the sources), `per-source` (every exported source) or `dominant` (only the dominant speaker's); see **Multi-speaker**. An invite that names none gets `mix`, or `per-source` with `audio/opus`. Absent from a v1.0 gateway, meaning `per-source`. |
 | `mix` | object | no (v1.2) | Only with `fanIn: "mix"`: every option of the mix in effect for this session (see **Mix options**). |
+| `chat` | boolean | no (v1.3) | `true` for an agent invited with chat: the room's public chat arrives as `chat` events and the agent may write to it (see **`chat`** in both directions). Absent otherwise. |
 | `sessionId` | string | yes | Unique per dial, so a redial after a bridge reconnect is distinguishable from a new session. |
 | `agentId` | string | no | The agent being dialed, as provisioned. Lets one server host many bots. Absent only on the dev `?endpoint=` path. |
 | `conference` | string | no | The room the agent was invited to, spelled as in the meeting URL (lower-case, percent-encoded): `<room>`, or `<tenant>/<room>` on a multi-tenant deployment. Never an internal XMPP address. |
@@ -221,6 +223,34 @@ show the agent speaking exactly as on the PCM path. PCM16 at 24 kHz remains the 
 Sent back to the agent once the gateway pacer has released audio past a `mark` the agent queued.
 It approximates "played" — the gateway has no true client-playout feedback.
 
+### `chat` (v1.3, the room's public chat)
+```json
+{ "event": "chat",
+  "chat": { "id": "m-8841", "text": "Where are we on the release?",
+            "from": { "id": "3f2a9c", "displayName": "Dana" },
+            "mentionsAgent": true, "timestamp": 1797951600000 },
+  "sequenceNumber": 91 }
+```
+| field | type | req | meaning |
+|---|---|---|---|
+| `chat.id` | string | no | The message's id in the room; what an answer names in `inReplyTo`. Absent when the sender's client gave the message none. |
+| `chat.text` | string | yes | The message as written. |
+| `chat.from.id` | string | yes | The sender's participant id: the part before `-a0` of that participant's audio `tag`. The only identity of the sender. |
+| `chat.from.displayName` | string | no | The name the sender chose. Not verified: a participant can take any name. |
+| `chat.mentionsAgent` | boolean | yes | Whether the text has the agent's display name in it, as a whole word in any case. |
+| `chat.timestamp` | number | yes | When the meeting got the message, in milliseconds since the Unix epoch. |
+
+Only an agent invited with `chat: true` gets these, and its `info` then says `chat: true`. It gets the
+room's public text messages from the participants who allowed the agent, from when its socket
+opens: no earlier message, no private message, no reaction, no edit or removal of a message, nothing
+that an agent wrote (itself included), and nothing at all while anyone in the meeting has end-to-end
+encryption on. In a meeting with visitors, what a visitor writes is not passed on.
+
+Delivery is at most once. No message is sent twice, and one can be missing: the meeting passes on
+no more than its own rate per agent (120 a minute by default) and no message above its own length limit (4096 bytes by default), and a
+reconnect inside the gateway recovers only the last messages. The event is sent as the message
+arrives, with no place in the order of the audio.
+
 ## Agent → gateway
 
 ### `media` (the agent's speech)
@@ -245,13 +275,33 @@ released can still play out.
 ```
 Queued in order with `media`; echoed back (gateway→agent `mark`) when the pacer releases past it.
 
+### `chat` (v1.3, write to the room's chat)
+```json
+{ "event": "chat", "chat": { "text": "On track for Thursday.", "inReplyTo": "m-8841" } }
+```
+| field | type | req | meaning |
+|---|---|---|---|
+| `chat.text` | string | yes | The message: not empty, not only whitespace, and at most 4096 bytes of UTF-8 unless the deployment sets another limit. |
+| `chat.inReplyTo` | string | no | The `id` of the message this one answers: 1 to 128 bytes, no control character. `null` counts as absent. |
+
+The gateway writes the message to the room's public chat under the agent's display name, for
+everyone in the meeting. It passes it on at once and in the order sent: it is not queued with the
+audio, and `clear` does not drop it. An agent may write 20 messages a minute unless the deployment
+sets another limit, with at most 16 waiting for the meeting, which has a rate of its own (60 a minute by default).
+
+A message that is not valid, one over a limit and one that the meeting refuses (while anyone has
+end-to-end encryption on, for example) is dropped and counted, and the session continues. The agent
+is not told: v1.3 has no result event. When chat is off for the session (`info` has no `chat`), the
+gateway sends no `chat` and drops any that it receives.
+
 ### `end` (agent-initiated teardown)
 ```json
 { "event": "end" }
 ```
 The agent signals its session is complete. The gateway sends nothing further, closes the agent's
 socket normally (1000) and ends the bridge leg with application close code 4001 (`agent ended`),
-which the bridge treats as terminal: no redial.
+which the bridge treats as terminal: no redial. Chat that the agent sent before `end` is still
+written to the room.
 
 ### Bridge-leg close codes (gateway internal)
 
@@ -301,6 +351,8 @@ acted on or the agent breaks the contract, `ended` on `end`.
 - `customParameters` — free-form provisioning passthrough.
 - `fanIn` — chosen per agent at invite; `per-source`, `dominant` and `mix` exist, further policies
   are additive the same way. So are further fields of `mix`.
+- `chat` — chosen per agent at invite; further fields of the `chat` object, in either direction, are
+  additive the same way.
 
 ## Conformance
 

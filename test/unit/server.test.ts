@@ -160,12 +160,35 @@ vi.mock('../../src/agentproxy', () => ({
 // The status reports server.ts gave the provisioning client, as their arguments.
 const statusReports = vi.hoisted(() => [] as unknown[][]);
 
+// What the provisioning client answers a dial config request with, and the chat calls server.ts made on it.
+const provisioningCalls = vi.hoisted(() => ({
+	dialConfig: undefined as unknown,
+	chatStreams: [] as Array<{ args: any[]; closed: boolean }>,
+	chatPosts: [] as unknown[][],
+}));
+
 vi.mock('../../src/agent/ProvisioningClient', () => ({
 	// Plain class (not vi.fn) so mockReset doesn't clear the implementation.
 	ProvisioningClient: class {
 		enabled = true;
 		async report(...args: unknown[]) {
 			statusReports.push(args);
+		}
+		async fetchDialConfig() {
+			return provisioningCalls.dialConfig;
+		}
+		openChatStream(...args: any[]) {
+			const stream = { args, closed: false };
+			provisioningCalls.chatStreams.push(stream);
+			return {
+				close: () => {
+					stream.closed = true;
+				},
+			};
+		}
+		async postChat(...args: unknown[]) {
+			provisioningCalls.chatPosts.push(args);
+			return { status: 'posted', id: 'x-1' };
 		}
 	},
 }));
@@ -932,6 +955,123 @@ describe('HTTP request handler', () => {
 				},
 				{ deniedHosts: ['agent.example'] },
 			);
+		});
+	});
+
+	describe("the room's chat of an /agent session", () => {
+		/**
+		 * Upgrades /agent with the dial config the provisioning API answers with, runs `check` with the session's
+		 * chat option and the `add` of the chat counter, and puts the config back.
+		 */
+		async function upgradeAgent(
+			dialConfig: Record<string, unknown>,
+			check: (chat: any, counted: ReturnType<typeof vi.fn>) => Promise<void>,
+			query = 'conference=room%40muc&agentId=agent-1',
+		) {
+			const original = {
+				enableAgent: (mockedConfig as any).enableAgent,
+				agent: (mockedConfig as any).agent,
+				handleUpgrade: wss.handleUpgrade,
+			};
+			(mockedConfig as any).enableAgent = true;
+			(mockedConfig as any).agent = {
+				sharedSecret: '',
+				allowUnauthenticated: true,
+				allowEndpointParam: query.includes('endpoint='),
+				requireWss: true,
+				allowedHosts: [],
+				deniedHosts: [],
+				allowedPorts: [],
+				dialTimeoutMs: 10000,
+				allowPrivateEndpoints: true, // skips the endpoint guard's DNS lookup
+				paceLeadMs: 0,
+				chatMaxLength: 2000,
+				chatMaxPerMinute: 10,
+			};
+			wss.handleUpgrade = (_req: unknown, _socket: unknown, _head: unknown, done: (ws: unknown) => void) => done(makeMockWs());
+			const counted = vi.fn();
+			// mockReset (vitest config) clears the instruments mock before each test.
+			vi.mocked(getInstruments).mockReturnValue({ agentDialFailuresTotal: { add: vi.fn() }, agentChatEventsTotal: { add: counted } } as any);
+			agentSessions.length = 0;
+			provisioningCalls.dialConfig = { status: 'ok', config: dialConfig };
+			provisioningCalls.chatStreams.length = 0;
+			provisioningCalls.chatPosts.length = 0;
+
+			try {
+				upgradeHandler(
+					{ url: `/agent?sessionId=s1&${query}`, method: 'GET', headers: { host: 'localhost' } },
+					{ write: vi.fn(), destroy: vi.fn() },
+					Buffer.alloc(0),
+				);
+				await vi.waitFor(() => expect(agentSessions).toHaveLength(1));
+				await check(agentSessions[0].options.chat, counted);
+			} finally {
+				agentSessions.forEach((session) => session.handlers.closed?.());
+				(mockedConfig as any).enableAgent = original.enableAgent;
+				(mockedConfig as any).agent = original.agent;
+				wss.handleUpgrade = original.handleUpgrade;
+			}
+		}
+
+		const CHAT_FRAME = 'id: 1a-1\nevent: chat\ndata: {"text":"hi","from":{"id":"abc12345"},"mentionsAgent":false,"timestamp":1797951600000}\n\n';
+
+		it('gives a session invited with chat the chat stream of its conference and agent, and the configured limits', async () => {
+			await upgradeAgent({ endpoint: { url: 'wss://agent.example/ws' }, chat: true }, async (chat, counted) => {
+				expect(chat).toMatchObject({ maxTextBytes: 2000, maxPostsPerMinute: 10 });
+				// The session opens it, once the agent's socket is open.
+				expect(provisioningCalls.chatStreams).toHaveLength(0);
+
+				const received: unknown[] = [];
+				const handle = chat.open((message: unknown) => received.push(message));
+				expect(provisioningCalls.chatStreams).toHaveLength(1);
+				const [conference, agentId, lastEventId, sink] = provisioningCalls.chatStreams[0].args;
+				expect([conference, agentId, lastEventId]).toEqual(['room@muc', 'agent-1', undefined]);
+
+				sink.onOpen();
+				sink.onData(CHAT_FRAME);
+				expect(received).toEqual([{ text: 'hi', from: { id: 'abc12345' }, mentionsAgent: false, timestamp: 1797951600000 }]);
+				expect(counted.mock.calls).toEqual([[1, { event: 'stream_opened' }]]);
+
+				handle.close();
+				expect(provisioningCalls.chatStreams[0].closed).toBe(true);
+			});
+		});
+
+		it("writes the agent's message to the room through the provisioning API", async () => {
+			await upgradeAgent({ endpoint: { url: 'wss://agent.example/ws' }, chat: true }, async (chat) => {
+				await expect(chat.post('On it', 'm-8841')).resolves.toEqual({ status: 'posted', id: 'x-1' });
+				await chat.post('Done');
+				expect(provisioningCalls.chatPosts).toEqual([
+					['room@muc', 'agent-1', 'On it', 'm-8841'],
+					['room@muc', 'agent-1', 'Done', undefined],
+				]);
+			});
+		});
+
+		it('counts what the session says of its chat', async () => {
+			await upgradeAgent({ endpoint: { url: 'wss://agent.example/ws' }, chat: true }, async (_chat, counted) => {
+				agentSessions[0].handlers.chatEvent('delivered');
+				agentSessions[0].handlers.chatEvent('dropped_rate_limited');
+				expect(counted.mock.calls).toEqual([
+					[1, { event: 'delivered' }],
+					[1, { event: 'dropped_rate_limited' }],
+				]);
+			});
+		});
+
+		it('gives no chat to a session invited without it', async () => {
+			for (const dialConfig of [{ endpoint: { url: 'wss://agent.example/ws' } }, { endpoint: { url: 'wss://agent.example/ws' }, chat: 'true' }]) {
+				await upgradeAgent(dialConfig, async (chat) => {
+					expect(chat).toBeUndefined();
+					expect(agentSessions[0].options).not.toHaveProperty('chat');
+				});
+			}
+		});
+
+		it('says so once, at info, when chat is on for a session', async () => {
+			await upgradeAgent({ endpoint: { url: 'wss://agent.example/ws' }, chat: true }, async () => {
+				expect(vi.mocked(logger.info).mock.calls.filter(([line]) => line === 'Agent agent-1: chat is on')).toHaveLength(1);
+			});
 		});
 	});
 });

@@ -33,6 +33,8 @@ export interface ResolvedDial {
 	mix?: Partial<MixConfig>;
 	/** Fields of the dial config's `mix` this relay does not know; ignored, and said once by the caller. */
 	unknownMixOptions?: string[];
+	/** The agent was invited with chat. */
+	chat?: true;
 }
 
 /**
@@ -111,6 +113,7 @@ export function resolveDialConfig(dial: AgentDialConfig, requireWss: boolean): D
 			fanIn,
 			...(mix !== undefined && Object.keys(mix).length > 0 ? { mix } : {}),
 			...(unknownMixOptions !== undefined && unknownMixOptions.length > 0 ? { unknownMixOptions } : {}),
+			...(dial.chat === true ? { chat: dial.chat } : {}),
 		},
 	};
 }

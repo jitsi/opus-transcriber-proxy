@@ -17,14 +17,26 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { describe, it, expect, vi } from 'vitest';
-import { ProvisioningClient, ProvisioningResponse, conferenceRoute } from '../../src/agent/ProvisioningClient';
+import { ProvisioningClient, ProvisioningResponse, conferenceRoute, type ChatStreamSink } from '../../src/agent/ProvisioningClient';
 
 type Reply = ProvisioningResponse | Error;
 
+/** A chat stream sink that writes down what it is told, in order. */
+function recordingSink() {
+	const events: string[] = [];
+	const sink: ChatStreamSink = {
+		onOpen: () => events.push('open'),
+		onData: (chunk) => events.push(`data ${chunk}`),
+		onRefused: (status, body) => events.push(`refused ${status} ${body}`),
+		onClose: (reason) => events.push(`close ${reason}`),
+	};
+	return { events, sink };
+}
+
 function client(replies: Reply[]) {
-	const calls: Array<{ method: string; path: string; body?: string }> = [];
-	const request = vi.fn(async (method: 'GET' | 'POST', path: string, body?: string) => {
-		calls.push({ method, path, body });
+	const calls: Array<{ method: string; path: string; body?: string; ownConnection?: boolean }> = [];
+	const request = vi.fn(async (method: 'GET' | 'POST', path: string, body?: string, ownConnection?: boolean) => {
+		calls.push({ method, path, body, ownConnection });
 		const next = replies.shift();
 		if (next instanceof Error) {
 			throw next;
@@ -183,6 +195,63 @@ describe('ProvisioningClient with haproxy routing', () => {
 		expect(logger.warn).not.toHaveBeenCalled();
 	});
 
+	it('routes a chat post like a status report and a chat stream like a dial', async () => {
+		const posts: Array<{ method: string; path: string }> = [];
+		const streams: string[] = [];
+		const c = new ProvisioningClient({
+			url: 'https://signal-api-meet-stage-8x8.jitsi.net/voice-agent',
+			routing: 'haproxy',
+			logger: { info: vi.fn(), warn: vi.fn() },
+			request: async (method, path) => {
+				posts.push({ method, path });
+				return { status: 200, body: '' };
+			},
+			stream: (path) => {
+				streams.push(path);
+				return { close: () => undefined };
+			},
+		});
+		await c.postChat('[acme]room1@conference.stage.8x8.vc', 'agent-1', 'On it.');
+		c.openChatStream('[acme]room1@conference.stage.8x8.vc', 'agent-1', undefined, recordingSink().sink);
+		expect(posts).toEqual([{ method: 'POST', path: '/acme/voice-agent/chat?room=room1' }]);
+		expect(streams).toEqual(['/acme/voice-agent/chat?conference=%5Bacme%5Droom1%40conference.stage.8x8.vc&agentId=agent-1&room=room1']);
+	});
+
+	it('does not say again for the chat routes that a breakout room cannot be placed', async () => {
+		const logger = { info: vi.fn(), warn: vi.fn() };
+		const request = vi.fn(async () => ({ status: 200, body: '' }));
+		const stream = vi.fn(() => ({ close: () => undefined }));
+		const c = new ProvisioningClient({ url: 'https://signal-api.example/voice-agent', routing: 'haproxy', logger, request, stream });
+		await c.postChat('6f1c-breakout@breakout.stage.8x8.vc', 'agent-1', 'On it.');
+		c.openChatStream('6f1c-breakout@breakout.stage.8x8.vc', 'agent-1', undefined, recordingSink().sink);
+		expect(request).toHaveBeenCalledWith('POST', '/voice-agent/chat?room=6f1c-breakout', expect.any(String), true);
+		expect(stream).toHaveBeenCalledTimes(1);
+		expect(logger.warn).not.toHaveBeenCalled();
+	});
+
+	it('fails a chat post and ends a chat stream for a conference it cannot route, without a request', async () => {
+		const logger = { info: vi.fn(), warn: vi.fn() };
+		const request = vi.fn(async () => ({ status: 200, body: '' }));
+		const stream = vi.fn(() => ({ close: () => undefined }));
+		const c = new ProvisioningClient({ url: 'https://signal-api.example/voice-agent', routing: 'haproxy', logger, request, stream });
+		expect(await c.postChat('a/b/c', 'agent-1', 'On it.')).toEqual({ status: 'failed', reason: expect.stringMatching(/^conference cannot be routed: .* does not name one room$/) });
+		expect(logger.warn).not.toHaveBeenCalled();
+
+		const { events, sink } = recordingSink();
+		c.openChatStream('a/b/c', 'agent-1', undefined, sink);
+		expect(logger.warn.mock.calls).toEqual([[expect.stringMatching(/^Chat stream for agent agent-1 cannot be routed: .* does not name one room$/)]]);
+		// Not before the caller has the handle.
+		expect(events).toEqual([]);
+		await vi.waitFor(() => expect(events).toEqual(['refused 404 ']));
+
+		const closed = recordingSink();
+		c.openChatStream('a/b/c', 'agent-1', undefined, closed.sink).close();
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		expect(closed.events).toEqual([]);
+		expect(request).not.toHaveBeenCalled();
+		expect(stream).not.toHaveBeenCalled();
+	});
+
 	it('resolves the routed path on the API origin and keeps the Host override, over a real socket', async () => {
 		const seen: Array<{ url?: string; host?: string }> = [];
 		const server = http.createServer((req, res) => {
@@ -203,6 +272,112 @@ describe('ProvisioningClient with haproxy routing', () => {
 				{ url: '/v1/voice-agent/status', host: `127.0.0.1:${port}` },
 			]);
 		} finally {
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		}
+	});
+
+	it('sends each chat post on a connection of its own, over a real socket', async () => {
+		const seen: Array<{ url?: string; connection?: string; socket: unknown }> = [];
+		const server = http.createServer((req, res) => {
+			seen.push({ url: req.url, connection: req.headers.connection, socket: req.socket });
+			res.statusCode = 200;
+			res.end('{}');
+		});
+		await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+		const port = (server.address() as AddressInfo).port;
+		try {
+			const logger = { info: vi.fn(), warn: vi.fn() };
+			const c = new ProvisioningClient({ url: `http://127.0.0.1:${port}/voice-agent`, token: 't', logger, retryDelayMs: 0 });
+			await c.report('room1@conference.x', 'agent-1', 'active');
+			expect(await c.postChat('room1@conference.x', 'agent-1', 'On it.')).toEqual({ status: 'posted' });
+			expect(await c.postChat('room1@conference.x', 'agent-1', 'Done.')).toEqual({ status: 'posted' });
+			expect(seen.map(({ url }) => url)).toEqual(['/voice-agent/status', '/voice-agent/chat', '/voice-agent/chat']);
+			// Not the connection that the report left open, and not one another's.
+			expect(seen.slice(1).map(({ connection }) => connection)).toEqual(['close', 'close']);
+			expect(new Set(seen.map(({ socket }) => socket)).size).toBe(3);
+		} finally {
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		}
+	});
+
+	it('holds a chat stream open past the deadline of a request and reports every other outcome, over a real socket', async () => {
+		const seen: Array<{ url?: string; host?: string; accept?: string; authorization?: string; lastEventId?: string | string[] }> = [];
+		const streams = new Map<string, http.ServerResponse>();
+		const gone: string[] = [];
+		const server = http.createServer((req, res) => {
+			const agentId = new URL(req.url ?? '', 'http://relay').searchParams.get('agentId') ?? '';
+			seen.push({ url: req.url, host: req.headers.host, accept: req.headers.accept, authorization: req.headers.authorization, lastEventId: req.headers['last-event-id'] });
+			res.on('close', () => gone.push(agentId));
+			if (agentId === 'agent-off') {
+				res.writeHead(409, { 'Content-Type': 'application/json' });
+				res.end('{"error":"Chat is not on for this agent"}');
+			} else if (agentId === 'agent-json') {
+				res.writeHead(200, { 'Content-Type': 'application/json' });
+				res.end('{"agents":{}}');
+			} else if (agentId === 'agent-html') {
+				res.writeHead(502, { 'Content-Type': 'text/html' });
+				res.end('x'.repeat(1000));
+			} else if (agentId !== 'agent-silent') {
+				res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+				res.write(': open\n\n');
+				streams.set(agentId, res);
+			}
+		});
+		await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+		const port = (server.address() as AddressInfo).port;
+		try {
+			const logger = { info: vi.fn(), warn: vi.fn() };
+			const c = new ProvisioningClient({ url: `http://127.0.0.1:${port}/voice-agent/`, routing: 'haproxy', host: 'signal-api.example', token: 't', logger, timeoutMs: 300, maxBodyBytes: 64 });
+			const conference = '[acme]room1@conference.x';
+			const body = (events: string[]) => events.filter((event) => event.startsWith('data ')).map((event) => event.slice(5)).join('');
+			const rest = (events: string[]) => events.filter((event) => !event.startsWith('data '));
+
+			const held = recordingSink();
+			c.openChatStream(conference, 'agent-1', '9f3c2a17-41', held.sink);
+			await vi.waitFor(() => expect(body(held.events)).toBe(': open\n\n'));
+			expect(held.events[0]).toBe('open');
+			expect(seen).toEqual([{
+				url: '/acme/voice-agent/chat?conference=%5Bacme%5Droom1%40conference.x&agentId=agent-1&room=room1',
+				host: 'signal-api.example', accept: 'text/event-stream', authorization: 'Bearer t', lastEventId: '9f3c2a17-41',
+			}]);
+
+			// No answer within the deadline; by then the stream above is older than the deadline too.
+			const unanswered = recordingSink();
+			c.openChatStream(conference, 'agent-silent', undefined, unanswered.sink);
+			await vi.waitFor(() => expect(unanswered.events).toEqual(['close timeout']), { timeout: 3000 });
+			expect(seen[1].lastEventId).toBeUndefined();
+
+			// Two writes that cut a character in two.
+			const frame = Buffer.from('id: 9f3c2a17-42\nevent: chat\ndata: {"text":"zażółć"}\n\n');
+			const cut = frame.indexOf(Buffer.from('ż')) + 1;
+			streams.get('agent-1')!.write(frame.subarray(0, cut));
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			streams.get('agent-1')!.write(frame.subarray(cut));
+			await vi.waitFor(() => expect(body(held.events)).toBe(`: open\n\n${frame.toString()}`));
+			streams.get('agent-1')!.end();
+			await vi.waitFor(() => expect(rest(held.events)).toEqual(['open', 'close closed by the server']));
+
+			for (const [agentId, refusal] of [
+				['agent-off', 'refused 409 {"error":"Chat is not on for this agent"}'],
+				['agent-json', 'refused 200 {"agents":{}}'],
+				['agent-html', `refused 502 ${'x'.repeat(64)}`],
+			]) {
+				const refused = recordingSink();
+				c.openChatStream(conference, agentId, undefined, refused.sink);
+				await vi.waitFor(() => expect(refused.events).toEqual([refusal]));
+			}
+
+			const stopped = recordingSink();
+			const handle = c.openChatStream(conference, 'agent-2', undefined, stopped.sink);
+			await vi.waitFor(() => expect(body(stopped.events)).toBe(': open\n\n'));
+			handle.close();
+			await vi.waitFor(() => expect(gone).toContain('agent-2'));
+			expect(rest(stopped.events)).toEqual(['open']);
+			expect(rest(held.events)).toEqual(['open', 'close closed by the server']);
+			expect(unanswered.events).toEqual(['close timeout']);
+			expect(logger.warn).not.toHaveBeenCalled();
+		} finally {
+			server.closeAllConnections();
 			await new Promise<void>((resolve) => server.close(() => resolve()));
 		}
 	});
@@ -318,6 +493,21 @@ describe('ProvisioningClient', () => {
 			expect(await c.dialConfig('room@muc', 'agent-1')).not.toHaveProperty('mix');
 		});
 
+		it('says that the agent was invited with chat only when the API says exactly that', async () => {
+			const endpoint = { url: 'wss://bot.example.com/ws' };
+			const { c } = client([
+				{ status: 200, body: JSON.stringify({ endpoint, chat: true }) },
+				{ status: 200, body: JSON.stringify({ endpoint, chat: 'true' }) },
+				{ status: 200, body: JSON.stringify({ endpoint, chat: 1 }) },
+				{ status: 200, body: JSON.stringify({ endpoint, chat: false }) },
+				{ status: 200, body: JSON.stringify({ endpoint }) },
+			]);
+			expect(await c.dialConfig('room@muc', 'agent-1')).toEqual({ endpoint, chat: true });
+			for (let i = 0; i < 4; i++) {
+				expect(await c.dialConfig('room@muc', 'agent-1')).not.toHaveProperty('chat');
+			}
+		});
+
 		it('never passes on a room name that is an XMPP address', async () => {
 			const { c } = client([{ status: 200, body: JSON.stringify({ conference: 'room1@conference.example.com', endpoint: { url: 'wss://bot.example.com/ws' } }) }]);
 			expect((await c.dialConfig('room1@conference.example.com', 'agent-1'))?.conference).toBeUndefined();
@@ -338,6 +528,132 @@ describe('ProvisioningClient', () => {
 		});
 	});
 
+	describe('postChat', () => {
+		it('posts the text to the chat route, with the message it replies to when there is one, and returns the new message id', async () => {
+			const { c, calls, logger } = client([
+				{ status: 200, body: JSON.stringify({ agentId: 'agent-1', id: 'm-9001' }) },
+				{ status: 200, body: JSON.stringify({ agentId: 'agent-1', id: 'm-9002' }) },
+			]);
+			expect(await c.postChat('room@muc', 'agent-1', 'On it.')).toEqual({ status: 'posted', id: 'm-9001' });
+			expect(await c.postChat('room@muc', 'agent-1', 'We decided to ship.', 'm-8841')).toEqual({ status: 'posted', id: 'm-9002' });
+			expect(calls.map(({ method, path, ownConnection }) => ({ method, path, ownConnection }))).toEqual([
+				{ method: 'POST', path: 'chat', ownConnection: true },
+				{ method: 'POST', path: 'chat', ownConnection: true },
+			]);
+			expect(JSON.parse(calls[0].body!)).toEqual({ conference: 'room@muc', agentId: 'agent-1', text: 'On it.' });
+			expect(JSON.parse(calls[1].body!)).toEqual({ conference: 'room@muc', agentId: 'agent-1', text: 'We decided to ship.', inReplyTo: 'm-8841' });
+			expect(logger.info).not.toHaveBeenCalled();
+			expect(logger.warn).not.toHaveBeenCalled();
+		});
+
+		it('counts any 2xx as posted, without an id when the answer has none to read', async () => {
+			const { c } = client([{ status: 204, body: '' }, { status: 200, body: 'not json' }, { status: 200, body: 'null' }, { status: 200, body: '{"id":7}' }, { status: 201, body: '{"id":""}' }]);
+			for (let i = 0; i < 5; i++) {
+				const result = await c.postChat('room@muc', 'agent-1', 'On it.');
+				expect(result).toEqual({ status: 'posted' });
+				expect(result).not.toHaveProperty('id');
+			}
+		});
+
+		it('is refused by any other answer below 500 except 429, and is not tried again', async () => {
+			const statuses = [400, 401, 403, 404, 409, 413, 302];
+			const { c, request, logger } = client(statuses.map((status) => ({ status, body: JSON.stringify({ error: 'Missing or invalid text' }) })));
+			for (const status of statuses) {
+				expect(await c.postChat('room@muc', 'agent-1', 'On it.')).toEqual({ status: 'refused', httpStatus: status });
+			}
+			expect(request).toHaveBeenCalledTimes(statuses.length);
+			expect(logger.info).not.toHaveBeenCalled();
+			expect(logger.warn).not.toHaveBeenCalled();
+		});
+
+		it('fails on no answer, a 5xx or a 429, is not tried again, and gives a reason that never holds the text', async () => {
+			const text = 'the launch date is a secret';
+			const echo = JSON.stringify({ error: `cannot post "${text}"` });
+			const { c, request, logger } = client([
+				new Error('socket hang up'),
+				{ status: 500, body: echo },
+				{ status: 502, body: echo },
+				{ status: 503, body: echo },
+				{ status: 504, body: echo },
+				{ status: 429, body: echo },
+			]);
+			const results = [];
+			for (let i = 0; i < 6; i++) {
+				results.push(await c.postChat('room@muc', 'agent-1', text, 'm-8841'));
+			}
+			expect(results).toEqual([
+				{ status: 'failed', reason: 'provisioning API unreachable: socket hang up' },
+				{ status: 'failed', reason: 'provisioning API answered 500' },
+				{ status: 'failed', reason: 'provisioning API answered 502' },
+				{ status: 'failed', reason: 'provisioning API answered 503' },
+				{ status: 'failed', reason: 'provisioning API answered 504' },
+				{ status: 'failed', reason: 'provisioning API answered 429' },
+			]);
+			expect(request).toHaveBeenCalledTimes(6);
+			expect(JSON.stringify(results)).not.toContain('secret');
+			expect(logger.info).not.toHaveBeenCalled();
+			expect(logger.warn).not.toHaveBeenCalled();
+		});
+	});
+
+	describe('openChatStream', () => {
+		function streaming(options: { token?: string; host?: string } = { token: 't' }) {
+			const opened: Array<{ path: string; headers: Record<string, string>; sink: ChatStreamSink; close: ReturnType<typeof vi.fn> }> = [];
+			const logger = { info: vi.fn(), warn: vi.fn() };
+			const c = new ProvisioningClient({
+				url: 'http://prosody:5280/voice-agent',
+				logger,
+				stream: (path, headers, sink) => {
+					const close = vi.fn();
+					opened.push({ path, headers, sink, close });
+					return { close };
+				},
+				...options,
+			});
+			return { c, opened, logger };
+		}
+
+		it('opens the chat route by conference and agent id as an event stream, with the bearer', () => {
+			const { c, opened, logger } = streaming();
+			c.openChatStream('room@muc', 'agent-1', undefined, recordingSink().sink);
+			expect(opened).toHaveLength(1);
+			expect(opened[0].path).toBe('chat?conference=room%40muc&agentId=agent-1');
+			expect(opened[0].headers).toEqual({ Accept: 'text/event-stream', Authorization: 'Bearer t' });
+			expect(logger.info).not.toHaveBeenCalled();
+			expect(logger.warn).not.toHaveBeenCalled();
+		});
+
+		it('sends the Host override and the last event id when it has them, and no bearer when it has none', () => {
+			const { c, opened } = streaming({ host: 'signal-api.example' });
+			c.openChatStream('room@muc', 'agent-1', '9f3c2a17-41', recordingSink().sink);
+			expect(opened[0].headers).toEqual({ Accept: 'text/event-stream', Host: 'signal-api.example', 'Last-Event-ID': '9f3c2a17-41' });
+		});
+
+		it('leaves out a last event id that is not a short visible token', () => {
+			const { c, opened } = streaming();
+			for (const id of ['', 'two words', 'caf\u00e9', 'a\rb', '\u{1f44b}', 'x'.repeat(129)]) {
+				c.openChatStream('room@muc', 'agent-1', id, recordingSink().sink);
+				expect(opened.at(-1)!.headers, JSON.stringify(id)).not.toHaveProperty('Last-Event-ID');
+			}
+			c.openChatStream('room@muc', 'agent-1', 'x'.repeat(128), recordingSink().sink);
+			expect(opened.at(-1)!.headers['Last-Event-ID']).toBe('x'.repeat(128));
+		});
+
+		it('hands the sink to the transport as it is, and the handle of the transport to the caller', () => {
+			const { c, opened } = streaming();
+			const { events, sink } = recordingSink();
+			const handle = c.openChatStream('room@muc', 'agent-1', undefined, sink);
+			expect(opened[0].sink).toBe(sink);
+			opened[0].sink.onOpen();
+			opened[0].sink.onData(': open\n\n');
+			opened[0].sink.onClose('closed by the server');
+			expect(events).toEqual(['open', 'data : open\n\n', 'close closed by the server']);
+			expect(opened[0].close).not.toHaveBeenCalled();
+			handle.close();
+			expect(opened[0].close).toHaveBeenCalledTimes(1);
+		});
+	});
+
 	it('does nothing when no url is configured', async () => {
 		const request = vi.fn(async () => ({ status: 200, body: '' }));
 		const c = new ProvisioningClient({ url: '', logger: { info: vi.fn(), warn: vi.fn() }, request });
@@ -345,5 +661,19 @@ describe('ProvisioningClient', () => {
 		await c.report('room@muc', 'agent-1', 'active');
 		expect(await c.dialConfig('room@muc', 'agent-1')).toBeUndefined();
 		expect(request).not.toHaveBeenCalled();
+	});
+
+	it('has no chat when no url is configured: a post fails and a stream is answered 404, without a request', async () => {
+		const logger = { info: vi.fn(), warn: vi.fn() };
+		const request = vi.fn(async () => ({ status: 200, body: '' }));
+		const stream = vi.fn(() => ({ close: () => undefined }));
+		const c = new ProvisioningClient({ url: '', logger, request, stream });
+		expect(await c.postChat('room@muc', 'agent-1', 'On it.')).toEqual({ status: 'failed', reason: 'no provisioning API configured' });
+		const { events, sink } = recordingSink();
+		c.openChatStream('room@muc', 'agent-1', undefined, sink);
+		await vi.waitFor(() => expect(events).toEqual(['refused 404 ']));
+		expect(request).not.toHaveBeenCalled();
+		expect(stream).not.toHaveBeenCalled();
+		expect(logger.warn).not.toHaveBeenCalled();
 	});
 });

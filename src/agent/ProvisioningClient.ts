@@ -42,6 +42,8 @@ export interface AgentDialConfig {
 	fanIn?: string;
 	/** The `mix` fan-in's inline options, unchecked likewise (see `agent/mixConfig.ts`). */
 	mix?: unknown;
+	/** The agent was invited with chat: it gets the room's public chat on its socket and may write to it. */
+	chat?: true;
 }
 
 /** The outcome of fetching a dial config, so the caller can tell a retryable failure from a permanent one. */
@@ -63,6 +65,33 @@ export interface ProvisioningResponse {
 	body: string;
 }
 
+/** What became of a chat message an agent wrote. */
+export type ChatPostResult =
+	/** A 2xx: the room got the message. `id` is the new message's, when the answer has one. */
+	| { status: 'posted'; id?: string }
+	/** The API answered and did not take it: any other status below 500, except 429. */
+	| { status: 'refused'; httpStatus: number }
+	/** No answer, a 5xx or a 429, or a conference that cannot be routed. The reason never holds the text. */
+	| { status: 'failed'; reason: string };
+
+/**
+ * What a chat stream's transport tells its holder. One of three things happens: `onRefused` alone; `onClose` alone
+ * (no answer); or `onOpen`, any number of `onData`, then one `onClose`. Nothing is called after the handle's `close()`.
+ */
+export interface ChatStreamSink {
+	/** A 200 `text/event-stream` arrived. */
+	onOpen(): void;
+	/** A piece of the body, decoded as UTF-8 across chunk borders. */
+	onData(chunk: string): void;
+	/** Any other answer: there is no stream. `body` is cut at the cap of other responses. */
+	onRefused(status: number, body: string): void;
+	/** The connection ended or failed. */
+	onClose(reason: string): void;
+}
+
+/** A last event id worth sending back: the API's are short tokens, and Node throws on a header value outside Latin-1. */
+const SENDABLE_EVENT_ID = /^[\x21-\x7e]{1,128}$/;
+
 export type ProvisioningRouting = 'direct' | 'haproxy';
 
 export interface ProvisioningClientOptions {
@@ -80,8 +109,10 @@ export interface ProvisioningClientOptions {
 	/** Host header override, for a prosody that routes HTTP by virtual host. */
 	host?: string;
 	logger: { info: (...args: unknown[]) => void; warn: (...args: unknown[]) => void };
-	/** Injectable transport for tests. */
-	request?: (method: 'GET' | 'POST', path: string, body?: string) => Promise<ProvisioningResponse>;
+	/** Injectable transport for tests. `ownConnection`: the request must not go on a connection kept from an earlier one. */
+	request?: (method: 'GET' | 'POST', path: string, body?: string, ownConnection?: boolean) => Promise<ProvisioningResponse>;
+	/** Injectable transport of the chat stream, for tests. */
+	stream?: (path: string, headers: Record<string, string>, sink: ChatStreamSink) => { close(): void };
 	retryDelayMs?: number;
 	timeoutMs?: number;
 	/** Attempts per status report (default 5), spaced by retryDelayMs doubling each time. */
@@ -98,18 +129,26 @@ export interface ProvisioningClientOptions {
  * jicofo or the bridge, and it posts the media leg's lifecycle (`POST status`): the gateway is the only component
  * that sees the customer socket, so it owns `active` (socket open), `failed` (dial failed) and `ended` (agent
  * sent `end`). Status reports retry a transport error or 5xx with backoff; a 404 means the agent is already gone
- * (under haproxy routing, also that the shard reached does not hold the room).
+ * (under haproxy routing, also that the shard reached does not hold the room). For an agent invited with chat it
+ * also opens the room's chat stream (`GET chat`) and posts what the agent writes (`POST chat`), once each: the
+ * stream's holder reopens it, and a post is never repeated.
  */
 export class ProvisioningClient {
-	private readonly request: (method: 'GET' | 'POST', path: string, body?: string) => Promise<ProvisioningResponse>;
+	private readonly request: (method: 'GET' | 'POST', path: string, body?: string, ownConnection?: boolean) => Promise<ProvisioningResponse>;
+	private readonly stream: (path: string, headers: Record<string, string>, sink: ChatStreamSink) => { close(): void };
 	private readonly routing: ProvisioningRouting;
 	/** The API's path under its origin, for haproxy routing (the tenant goes in front of it). */
 	private readonly basePath: string;
+	private readonly timeoutMs: number;
+	private readonly maxBodyBytes: number;
 
 	constructor(private readonly options: ProvisioningClientOptions) {
 		this.routing = options.routing ?? 'direct';
 		this.basePath = this.routing === 'haproxy' && options.url ? new URL(options.url).pathname.replace(/\/+$/, '') : '';
-		this.request = options.request ?? ((method, path, body) => this.send(method, path, body));
+		this.timeoutMs = options.timeoutMs ?? 5000;
+		this.maxBodyBytes = options.maxBodyBytes ?? 64 * 1024;
+		this.request = options.request ?? ((method, path, body, ownConnection) => this.send(method, path, body, ownConnection));
+		this.stream = options.stream ?? ((path, headers, sink) => this.openStream(path, headers, sink));
 	}
 
 	/**
@@ -117,12 +156,13 @@ export class ProvisioningClient {
 	 * `/<tenant>/<base path>/<route>?…&room=<room>`, the form HAProxy keys its stick table on: the tenant from the
 	 * path and the room from the parameter, both lower-cased, `%25` normalised to `%` and nothing else decoded. So
 	 * the room must be spelled byte for byte as the meeting's own connection spells it (see [conferenceRoute]).
+	 * The chat routes pass `warnBreakout` false: the dial before them said it, and they are called many times.
 	 */
-	private route(path: string, conference: string): string {
+	private route(path: string, conference: string, warnBreakout = true): string {
 		if (this.routing !== 'haproxy') {
 			return path;
 		}
-		if (/@breakout\./.test(conference)) {
+		if (warnBreakout && /@breakout\./.test(conference)) {
 			// A breakout room's JID names nothing HAProxy knows; the main room is not on this leg's URL.
 			this.options.logger.warn(`haproxy routing cannot place breakout room ${conference}: routed by its own id`);
 		}
@@ -206,6 +246,7 @@ export class ProvisioningClient {
 			mediaFormat?: { encoding?: unknown };
 			fanIn?: unknown;
 			mix?: unknown;
+			chat?: unknown;
 		};
 		try {
 			parsed = JSON.parse(response.body);
@@ -232,6 +273,7 @@ export class ProvisioningClient {
 			...(typeof encoding === 'string' ? { mediaFormat: { encoding } } : {}),
 			...(typeof fanIn === 'string' ? { fanIn } : {}),
 			...(parsed.mix !== undefined && parsed.mix !== null ? { mix: parsed.mix } : {}),
+			...(parsed.chat === true ? { chat: parsed.chat } : {}),
 			...(customParameters !== null && typeof customParameters === 'object' && !Array.isArray(customParameters)
 				? { customParameters: customParameters as Record<string, unknown> }
 				: {}),
@@ -290,15 +332,145 @@ export class ProvisioningClient {
 		}
 	}
 
-	private send(method: 'GET' | 'POST', path: string, body?: string): Promise<ProvisioningResponse> {
+	/**
+	 * Posts what an agent wrote to the room's chat. One attempt, whatever comes of it: the route is not idempotent,
+	 * so a repeated post could put the message in the room twice. Logs nothing: the caller logs and counts.
+	 */
+	async postChat(conference: string, agentId: string, text: string, inReplyTo?: string): Promise<ChatPostResult> {
+		if (!this.enabled) {
+			return { status: 'failed', reason: 'no provisioning API configured' };
+		}
+		let path: string;
+		try {
+			path = this.route('chat', conference, false);
+		} catch (error) {
+			return { status: 'failed', reason: `conference cannot be routed: ${error instanceof Error ? error.message : String(error)}` };
+		}
+		let response: ProvisioningResponse;
+		try {
+			// On a connection of its own: the API may close one kept from an earlier request just as this is written
+			// to it, and a post that is lost that way is not sent again.
+			response = await this.request('POST', path, JSON.stringify({ conference, agentId, text, ...(inReplyTo !== undefined ? { inReplyTo } : {}) }), true);
+		} catch (error) {
+			return { status: 'failed', reason: `provisioning API unreachable: ${error instanceof Error ? error.message : String(error)}` };
+		}
+		// The body of an answer that is not a 2xx may quote the request, so no outcome carries it.
+		if (response.status >= 500 || response.status === 429) {
+			return { status: 'failed', reason: `provisioning API answered ${response.status}` };
+		}
+		if (response.status < 200 || response.status >= 300) {
+			return { status: 'refused', httpStatus: response.status };
+		}
+		let id: unknown;
+		try {
+			id = (JSON.parse(response.body) as { id?: unknown } | null)?.id;
+		} catch {
+			// The room has the message all the same.
+		}
+		return { status: 'posted', ...(typeof id === 'string' && id !== '' ? { id } : {}) };
+	}
+
+	/**
+	 * Opens the room's chat for an agent as a server-sent-event stream and hands it to `sink` as it comes: the holder
+	 * parses it and reopens it (`agent/chatStream.ts`). A conference that cannot be routed is answered as a room that
+	 * is not there, on a later tick: no other attempt would differ, and a 404 is what ends the holder's stream.
+	 */
+	openChatStream(conference: string, agentId: string, lastEventId: string | undefined, sink: ChatStreamSink): { close(): void } {
+		let path: string | undefined;
+		if (this.enabled) {
+			try {
+				path = this.route(`chat?conference=${encodeURIComponent(conference)}&agentId=${encodeURIComponent(agentId)}`, conference, false);
+			} catch (error) {
+				this.options.logger.warn(`Chat stream for agent ${agentId} cannot be routed: ${error instanceof Error ? error.message : String(error)}`);
+			}
+		}
+		if (path === undefined) {
+			const refusal = setTimeout(() => sink.onRefused(404, ''), 0);
+			return { close: () => clearTimeout(refusal) };
+		}
+		return this.stream(path, {
+			Accept: 'text/event-stream',
+			...(this.options.token ? { Authorization: `Bearer ${this.options.token}` } : {}),
+			...(this.options.host ? { Host: this.options.host } : {}),
+			...(lastEventId !== undefined && SENDABLE_EVENT_ID.test(lastEventId) ? { 'Last-Event-ID': lastEventId } : {}),
+		}, sink);
+	}
+
+	/**
+	 * The chat stream's default transport. The answer's headers have `timeoutMs` to arrive, and so has the whole of
+	 * an answer that is not a stream; an open stream has no deadline and no idle timeout, its holder watches for
+	 * silence.
+	 */
+	private openStream(path: string, headers: Record<string, string>, sink: ChatStreamSink): { close(): void } {
+		const url = new URL(path, this.options.url.replace(/\/+$/, '') + '/');
+		const request = (url.protocol === 'https:' ? https : http).request(url, { method: 'GET', headers });
+		const deadline = setTimeout(() => request.destroy(new Error('timeout')), this.timeoutMs);
+		let settled = false;
+		let report = (reason: string) => sink.onClose(reason);
+		const finish = (reason: string) => {
+			if (settled) {
+				return;
+			}
+			settled = true;
+			clearTimeout(deadline);
+			report(reason);
+		};
+		request.on('response', (response) => {
+			if (settled) {
+				return;
+			}
+			response.on('error', (error) => finish(error.message));
+			if (response.statusCode === 200 && /^\s*text\/event-stream\s*(;|$)/i.test(response.headers['content-type'] ?? '')) {
+				clearTimeout(deadline);
+				response.setEncoding('utf8');
+				response.on('data', (chunk: string) => {
+					if (!settled) {
+						sink.onData(chunk);
+					}
+				});
+				response.on('end', () => finish('closed by the server'));
+				sink.onOpen();
+				return;
+			}
+			// The status is the answer: whatever ends the exchange from here on, it is reported with the body read so far.
+			const chunks: Buffer[] = [];
+			let bytes = 0;
+			report = () => sink.onRefused(response.statusCode ?? 0, Buffer.concat(chunks).toString());
+			response.on('data', (chunk: Buffer) => {
+				if (settled) {
+					return;
+				}
+				chunks.push(chunk.subarray(0, this.maxBodyBytes - bytes));
+				bytes += chunk.length;
+				if (bytes > this.maxBodyBytes) {
+					finish('');
+					request.destroy();
+				}
+			});
+			response.on('end', () => finish(''));
+		});
+		request.on('error', (error) => finish(error.message));
+		request.on('close', () => finish('connection closed'));
+		request.end();
+		return {
+			close: () => {
+				settled = true;
+				clearTimeout(deadline);
+				request.destroy();
+			},
+		};
+	}
+
+	private send(method: 'GET' | 'POST', path: string, body?: string, ownConnection = false): Promise<ProvisioningResponse> {
 		// A relative route resolves under the base path; an absolute one (haproxy routing) under the origin.
 		const url = new URL(path, this.options.url.replace(/\/+$/, '') + '/');
 		const transport = url.protocol === 'https:' ? https : http;
-		const timeoutMs = this.options.timeoutMs ?? 5000;
-		const maxBodyBytes = this.options.maxBodyBytes ?? 64 * 1024;
+		const { timeoutMs, maxBodyBytes } = this;
 		return new Promise((resolve, reject) => {
 			const request = transport.request(url, {
 				method,
+				// No agent: Node opens a connection for this request alone and closes it after the answer.
+				...(ownConnection ? { agent: false } : {}),
 				// Node's own timeout is an idle timeout; the deadline below bounds the whole exchange.
 				timeout: timeoutMs,
 				headers: {

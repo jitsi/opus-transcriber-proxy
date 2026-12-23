@@ -174,6 +174,15 @@ function positiveMs(name: string, raw: string | undefined, fallback: number): nu
 	return fallback;
 }
 
+/** A whole number from `min` to `max`; anything else is reported and the default used. */
+function wholeNumberIn(name: string, raw: string | undefined, min: number, max: number, fallback: number): number {
+	if (raw === undefined || raw.trim() === '') return fallback;
+	const value = /^\s*\d+\s*$/.test(raw) ? Number(raw) : NaN;
+	if (Number.isSafeInteger(value) && value >= min && value <= max) return value;
+	warnConfig(`${name}=${JSON.stringify(raw)} is not a whole number from ${min} to ${max}; using ${fallback}`);
+	return fallback;
+}
+
 /** The most terms that the Gemini Live API takes in `inputAudioTranscription.customVocabulary`. */
 export const GEMINI_MAX_CUSTOM_VOCABULARY = 1000;
 export const GEMINI_ROTATE_AFTER_DEFAULT_MS = 480_000;
@@ -450,6 +459,11 @@ export const config = {
 		allowedPorts: portList('AGENT_ALLOWED_PORTS', process.env.AGENT_ALLOWED_PORTS),
 		// How long (ms) the WebSocket to the customer endpoint has to open before the dial fails.
 		dialTimeoutMs: positiveMs('AGENT_DIAL_TIMEOUT_MS', process.env.AGENT_DIAL_TIMEOUT_MS, 30000),
+		// The longest text (UTF-8 bytes) an agent invited with chat may write to the room in one message. The
+		// provisioning API refuses a text above its own limit (4096 by default), so a higher value here drops nothing.
+		chatMaxLength: wholeNumberIn('AGENT_CHAT_MAX_LENGTH', process.env.AGENT_CHAT_MAX_LENGTH, 1, 65536, 4096),
+		// How many chat messages an agent may write to the room in a minute.
+		chatMaxPerMinute: wholeNumberIn('AGENT_CHAT_MAX_PER_MINUTE', process.env.AGENT_CHAT_MAX_PER_MINUTE, 1, 600, 20),
 		// Dev/same-host opt-in: skip the private/internal-address SSRF denylist so the agent endpoint may be on
 		// localhost or an internal IP. Removes SSRF protection - never enable where untrusted callers can reach
 		// the /agent endpoint.

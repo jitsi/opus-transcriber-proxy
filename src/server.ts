@@ -16,6 +16,7 @@
 
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { AgentFailureCode, AgentLifecycleState, DialConfigResult, ProvisioningClient } from './agent/ProvisioningClient';
+import { ChatStream } from './agent/chatStream';
 import http from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { config, configWarnings, getAvailableProviders, getDefaultProvider, isValidProvider, isProviderAvailable, type Provider } from './config';
@@ -23,7 +24,7 @@ import { parseConfigOverrides } from './serverInfo';
 import { extractSessionParameters, type ISessionParameters, redactCredentials } from './utils';
 import { TranscriberProxy, type TranscriptionMessage } from './transcriberproxy';
 import { TranslatorProxy } from './translatorproxy';
-import { AgentProxy, CLOSE_CODE_ENDPOINT_UNREACHABLE, ENDPOINT_UNREACHABLE } from './agentproxy';
+import { AgentChatEvent, AgentChatOptions, AgentProxy, CLOSE_CODE_ENDPOINT_UNREACHABLE, ENDPOINT_UNREACHABLE } from './agentproxy';
 import { closeReason } from './agent/closeReason';
 import { DialResolution, ResolvedDial, resolveDial } from './agent/dial';
 import type { MixStats } from './agent/mix/SourceTrack';
@@ -294,11 +295,43 @@ function kvOverridden(): ReadonlySet<string> {
 	return kvOverriddenVariables;
 }
 
+/**
+ * The room's chat for an agent invited with it: the provisioning API's chat stream in, and its chat route out. The
+ * conference is the one the bridge named on the dial URL, as for the status reports.
+ */
+function agentChat(conference: string, agentId: string): AgentChatOptions {
+	const count = (event: string) => getInstruments().agentChatEventsTotal.add(1, { event });
+	return {
+		open: (onMessage) => {
+			const stream = new ChatStream({
+				open: (lastEventId, sink) => provisioning().openChatStream(conference, agentId, lastEventId, sink),
+				onMessage,
+				onEvent: count,
+				logger,
+				label: `agent ${agentId}`,
+			});
+			stream.start();
+			return stream;
+		},
+		post: (text, inReplyTo) => provisioning().postChat(conference, agentId, text, inReplyTo),
+		maxTextBytes: config.agent.chatMaxLength,
+		maxPostsPerMinute: config.agent.chatMaxPerMinute,
+	};
+}
+
 function handleAgentConnection(ws: WebSocket, endpoint: AgentEndpoint) {
 	logger.info(`New /agent connection, endpoint host=${new URL(endpoint.url).hostname}`);
 	if (endpoint.unknownMixOptions !== undefined) {
 		// The names come from the agent's own config: quoted, and cut, so they cannot split or flood the line.
 		logger.warn(`Agent ${endpoint.agentId ?? '?'}: ignoring unknown mix options ${JSON.stringify(endpoint.unknownMixOptions.slice(0, 16)).slice(0, 400)}`);
+	}
+	const chat = endpoint.chat && endpoint.conference !== undefined && endpoint.agentId !== undefined
+		? agentChat(endpoint.conference, endpoint.agentId)
+		: undefined;
+	if (chat) {
+		logger.info(`Agent ${endpoint.agentId}: chat is on`);
+	} else if (endpoint.chat) {
+		logger.warn(`Agent ${endpoint.agentId ?? '?'}: invited with chat, which needs the conference and agentId on the dial URL; chat is off`);
 	}
 
 	const agentSession = new AgentProxy(
@@ -326,6 +359,7 @@ function handleAgentConnection(ws: WebSocket, endpoint: AgentEndpoint) {
 			fanIn: endpoint.fanIn,
 			// Each option on its own: the agent's inline value, else this deployment's variable (KV included), else the default.
 			...(endpoint.fanIn === 'mix' ? { mix: resolveMixConfig(config.agent.mix, endpoint.mix, kvOverridden()) } : {}),
+			...(chat ? { chat } : {}),
 		},
 		createNodeTranslationRuntime(),
 	);
@@ -347,6 +381,8 @@ function handleAgentConnection(ws: WebSocket, endpoint: AgentEndpoint) {
 			}
 		}
 	});
+
+	agentSession.on('chatEvent', (event: AgentChatEvent) => getInstruments().agentChatEventsTotal.add(1, { event }));
 
 	agentSession.on('error', (message: string) => {
 		logger.error(`Agent session error (endpoint host=${new URL(endpoint.url).hostname}): ${message}`);
