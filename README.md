@@ -1,10 +1,10 @@
 # opus-transcriber-proxy
 
-Real-time WebSocket transcription proxy supporting multiple speech-to-text backends. Routes audio to OpenAI, Deepgram, Google Gemini, xAI or Mistral and streams transcription results back to clients.
+Real-time WebSocket transcription proxy supporting multiple speech-to-text backends. Routes audio to OpenAI, Deepgram, Google Gemini, xAI, Mistral or Gladia and streams transcription results back to clients.
 
 ## Features
 
-- **Multi-provider support** - OpenAI Realtime, Deepgram Nova, Google Gemini, xAI Grok, Mistral Voxtral
+- **Multi-provider support** - OpenAI Realtime, Deepgram Nova, Google Gemini, xAI Grok, Mistral Voxtral, Gladia
 - **Provider fallback** - Configurable priority order with automatic failover
 - **Multi-participant sessions** - Single WebSocket handles multiple audio streams
 - **Real-time streaming** - Interim and final transcription results
@@ -87,6 +87,7 @@ Set environment variables or use a `.env` file:
 | `GEMINI_API_KEY` | Google Gemini API key |
 | `XAI_API_KEY` | xAI API key |
 | `MISTRAL_API_KEY` | Mistral API key (Voxtral realtime) |
+| `GLADIA_API_KEY` | Gladia API key |
 
 ### Provider Options
 
@@ -102,6 +103,10 @@ Set environment variables or use a `.env` file:
 | `GEMINI_CUSTOM_VOCABULARY` | (none) | Comma-separated terms to bias recognition to. A term cannot contain a comma. The API takes up to 1000 terms; only the first 1000 are sent, with a warning at startup |
 | `GEMINI_ROTATE_AFTER_MS` | `480000` | Replace the Live API connection (10-minute limit) after this time, at a pause in speech. `0` disables the timed replacement (a `goAway` from the server still replaces the connection). Other values are moved into `60000`..`500000` with a warning |
 | `MISTRAL_MODEL` | `voxtral-mini-transcribe-realtime-3` | Mistral Voxtral realtime model |
+| `GLADIA_MODEL` | `solaria-3` | Gladia live model |
+| `GLADIA_API_URL` | `https://eu.api.gladia.io` | Gladia API host |
+| `GLADIA_LANGUAGES` | (auto) | Comma-separated two-letter codes to expect (e.g. `en,fr`) when the connection names no language; several turn on code-switching; omit for auto-detect |
+| `GLADIA_ENDPOINTING` | `0.3` | Seconds of silence (0.01 to 10) before Gladia ends an utterance |
 | `XAI_LANGUAGE` | (auto) | Language code (e.g. `en`, `fr`); omit for auto-detect |
 | `XAI_DIARIZE` | `false` | Enable speaker diarization |
 | `XAI_INCLUDE_LANGUAGE` | `false` | Append detected language to transcript text (e.g. `Hello [English]`) |
@@ -346,6 +351,7 @@ after it can have any `chunk`.
 | **Gemini** | Dedicated transcription model, interims, multilingual with code-switching |
 | **xAI** | Smart turn detection, diarization, language auto-detect, streaming |
 | **Mistral** | Voxtral realtime, multilingual, streaming |
+| **Gladia** | Interims, language auto-detect, code-switching, streaming |
 
 See [BACKENDS.md](BACKENDS.md) for detailed comparison and configuration.
 
