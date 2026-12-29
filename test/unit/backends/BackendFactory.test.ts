@@ -53,6 +53,14 @@ vi.mock('../../../src/backends/MistralBackend', () => ({
 	})),
 }));
 
+vi.mock('../../../src/backends/GladiaBackend', () => ({
+	GladiaBackend: vi.fn().mockImplementation((tag, participantInfo) => ({
+		tag,
+		participantInfo,
+		type: 'GladiaBackend',
+	})),
+}));
+
 vi.mock('../../../src/backends/DummyBackend', () => ({
 	DummyBackend: vi.fn().mockImplementation((tag, participantInfo) => ({
 		tag,
@@ -132,6 +140,16 @@ describe('BackendFactory', () => {
 			const backend = createBackend('test-tag', { id: 'participant-5' }, 'mistral');
 
 			expect(MistralBackend).toHaveBeenCalledWith('test-tag', { id: 'participant-5' });
+			expect(backend).toBeDefined();
+		});
+
+		it('should create GladiaBackend when provider is gladia', async () => {
+			const { createBackend } = await import('../../../src/backends/BackendFactory');
+			const { GladiaBackend } = await import('../../../src/backends/GladiaBackend');
+
+			const backend = createBackend('test-tag', { id: 'participant-6' }, 'gladia');
+
+			expect(GladiaBackend).toHaveBeenCalledWith('test-tag', { id: 'participant-6' });
 			expect(backend).toBeDefined();
 		});
 
@@ -231,6 +249,20 @@ describe('BackendFactory', () => {
 				language: undefined,
 				prompt: undefined,
 				model: 'voxtral-test-model',
+			});
+		});
+
+		it('should return Gladia config', async () => {
+			vi.stubEnv('GLADIA_MODEL', 'solaria-test-model');
+
+			const { getBackendConfig } = await import('../../../src/backends/BackendFactory');
+
+			const config = getBackendConfig('gladia');
+
+			expect(config).toEqual({
+				language: undefined,
+				prompt: undefined,
+				model: 'solaria-test-model',
 			});
 		});
 

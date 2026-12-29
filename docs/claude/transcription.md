@@ -54,7 +54,7 @@ OutgoingConnection (OutgoingConnection.ts) - One per participant (audio stream)
 
 **TranscriptionBackend** (`src/backends/TranscriptionBackend.ts`)
 - Abstract interface for transcription providers
-- Implementations: `OpenAIBackend`, `DeepgramBackend`, `GeminiBackend`, `MistralBackend`, `DummyBackend`
+- Implementations: `OpenAIBackend`, `DeepgramBackend`, `GeminiBackend`, `MistralBackend`, `GladiaBackend`, `DummyBackend`
 - Each backend handles provider-specific WebSocket protocol
 - `getDesiredAudioFormat(inputFormat)` returns the `AudioFormat` the backend wants to receive (replaces the old `wantsRawOpus()`)
 
@@ -104,8 +104,9 @@ When audio stops flowing, `OutgoingConnection` waits `FORCE_COMMIT_TIMEOUT` seco
 See README.md for the complete list.
 
 - `PROVIDERS_PRIORITY` - Provider priority order (default: openai,deepgram,gemini)
-- `OPENAI_API_KEY`, `DEEPGRAM_API_KEY`, `GEMINI_API_KEY`, `MISTRAL_API_KEY` - API keys
+- `OPENAI_API_KEY`, `DEEPGRAM_API_KEY`, `GEMINI_API_KEY`, `MISTRAL_API_KEY`, `GLADIA_API_KEY` - API keys
 - `MISTRAL_MODEL` - Mistral Voxtral realtime model (default: `voxtral-mini-transcribe-realtime-3`)
+- `GLADIA_MODEL`, `GLADIA_API_URL`, `GLADIA_LANGUAGES`, `GLADIA_ENDPOINTING` - Gladia live settings (see README.md)
 - `ENABLE_OPENAI_CUSTOM_PROVIDER` - Enable the openai_custom provider (default: false)
 - `OPENAI_CUSTOM_REQUIRE_WSS` - Require wss:// for openaiCustomUrl (default: true; set false to allow ws://)
 - `PORT`, `HOST` - Server listen config

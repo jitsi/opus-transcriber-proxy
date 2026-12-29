@@ -245,6 +245,16 @@ function parseFloatOrUndefined(value: string | undefined): number | undefined {
 	return isNaN(parsed) ? undefined : parsed;
 }
 
+/** Reads GLADIA_ENDPOINTING. Gladia takes 0.01 to 10 seconds and refuses the session otherwise. */
+function parseGladiaEndpointing(raw: string | undefined): number {
+	const fallback = 0.3;
+	if (!raw) return fallback;
+	const seconds = Number(raw);
+	if (seconds >= 0.01 && seconds <= 10) return seconds;
+	warnConfig(`GLADIA_ENDPOINTING=${raw} is not between 0.01 and 10 seconds; using ${fallback}`);
+	return fallback;
+}
+
 function parseAndValidateTags(value: string | undefined): string[] {
 	if (!value) return [];
 	const tags = value.split(',').map((t) => t.trim()).filter((t) => t);
@@ -252,7 +262,7 @@ function parseAndValidateTags(value: string | undefined): string[] {
 	return tags;
 }
 
-export type Provider = 'openai' | 'openai_custom' | 'gemini' | 'deepgram' | 'xai' | 'mistral' | 'dummy';
+export type Provider = 'openai' | 'openai_custom' | 'gemini' | 'deepgram' | 'xai' | 'mistral' | 'gladia' | 'dummy';
 
 export const config = {
 	// Provider priority list (comma-separated, first available is default)
@@ -411,6 +421,20 @@ export const config = {
 	mistral: {
 		apiKey: process.env.MISTRAL_API_KEY || '',
 		model: process.env.MISTRAL_MODEL || 'voxtral-mini-transcribe-realtime-3',
+	},
+
+	// Gladia live configuration
+	gladia: {
+		apiKey: process.env.GLADIA_API_KEY || '',
+		apiUrl: (process.env.GLADIA_API_URL || 'https://eu.api.gladia.io').replace(/\/+$/, ''),
+		model: process.env.GLADIA_MODEL || 'solaria-3',
+		// Languages to expect when the connection names none; empty = detect
+		languages: (process.env.GLADIA_LANGUAGES || '')
+			.split(',')
+			.map((language) => language.trim())
+			.filter(Boolean),
+		// Seconds of silence that end an utterance
+		endpointing: parseGladiaEndpointing(process.env.GLADIA_ENDPOINTING),
 	},
 
 	// Endpoint enablement (per container/worker). Transcribe/translate default true. The agent
@@ -661,6 +685,8 @@ export function isProviderAvailable(provider: Provider): boolean {
 			return !!config.xai.apiKey;
 		case 'mistral':
 			return !!config.mistral.apiKey;
+		case 'gladia':
+			return !!config.gladia.apiKey;
 		case 'dummy':
 			return config.enableDummyProvider; // Dummy only available if explicitly enabled
 		default:
@@ -672,7 +698,7 @@ export function isProviderAvailable(provider: Provider): boolean {
  * Get all available providers
  */
 export function getAvailableProviders(): Provider[] {
-	const allProviders: Provider[] = ['openai', 'openai_custom', 'gemini', 'deepgram', 'xai', 'mistral', 'dummy'];
+	const allProviders: Provider[] = ['openai', 'openai_custom', 'gemini', 'deepgram', 'xai', 'mistral', 'gladia', 'dummy'];
 	return allProviders.filter(isProviderAvailable);
 }
 
@@ -693,5 +719,5 @@ export function getDefaultProvider(): Provider | null {
  * Validate that a provider name is valid
  */
 export function isValidProvider(provider: string): provider is Provider {
-	return provider === 'openai' || provider === 'openai_custom' || provider === 'gemini' || provider === 'deepgram' || provider === 'xai' || provider === 'mistral' || provider === 'dummy';
+	return provider === 'openai' || provider === 'openai_custom' || provider === 'gemini' || provider === 'deepgram' || provider === 'xai' || provider === 'mistral' || provider === 'gladia' || provider === 'dummy';
 }

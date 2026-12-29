@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-This is a real-time WebSocket transcription proxy that routes audio (Opus or other formats) to multiple speech-to-text backends (OpenAI, Deepgram, Google Gemini, xAI, Mistral). It supports:
+This is a real-time WebSocket transcription proxy that routes audio (Opus or other formats) to multiple speech-to-text backends (OpenAI, Deepgram, Google Gemini, xAI, Mistral, Gladia). It supports:
 - Multi-participant sessions (one WebSocket handles multiple audio streams)
 - Provider fallback with configurable priority
 - Two deployment modes: Node.js standalone or Cloudflare Workers with Containers
@@ -130,7 +130,7 @@ Load only the documents the task touches. Each one is self-contained for its are
 | Task touches | Read |
 |---|---|
 | `/transcribe` session handling: `transcriberproxy.ts`, `OutgoingConnection.ts`, `SessionManager.ts`, retry/backoff, session resume, force commit, `config.ts` | `docs/claude/transcription.md`; `DISPATCHER_INTEGRATION.md` for the dispatcher side |
-| A transcription provider: `src/backends/*` (OpenAI, Deepgram, Gemini, xAI incl. long-turn cap and granular finals, Mistral), adding a backend | `docs/claude/transcription-backends.md`, then `BACKENDS.md` for measured provider behaviour |
+| A transcription provider: `src/backends/*` (OpenAI, Deepgram, Gemini, xAI incl. long-turn cap and granular finals, Mistral, Gladia), adding a backend | `docs/claude/transcription-backends.md`, then `BACKENDS.md` for measured provider behaviour |
 | Audio formats, decoders, Opus WASM/native builds, `binding.gyp`, `native/`, `OpusEncoder`, audio levels | `docs/claude/audio-codec.md` |
 | `/translate`: `translatorproxy.ts`, `TranslatorConnection.ts`, `RtpTimestamper.ts`, `MediaPacer.ts`, `src/translate/`, usage reporting, talk boundaries, pacing | `docs/claude/translate.md`, then `TRANSLATION_BACKENDS.md` |
 | `/agent`: `agentproxy.ts`, `src/agent/`, dial config, SSRF guard, fan-in, agent media format | `docs/claude/agent.md`, then `AGENT_PROTOCOL.md` (media contract) and `AGENT_REST_API.md` (provisioning contract) |
@@ -215,6 +215,7 @@ src/
 │   ├── GeminiBackend.ts          # Gemini implementation
 │   ├── XAIBackend.ts             # xAI implementation
 │   ├── MistralBackend.ts         # Mistral Voxtral realtime implementation
+│   ├── GladiaBackend.ts          # Gladia live implementation
 │   └── DummyBackend.ts           # Test/stats backend
 ├── OpusDecoder/
 │   ├── OpusAudioDecoder.ts       # High-level AudioDecoder (gap detection + concealment)

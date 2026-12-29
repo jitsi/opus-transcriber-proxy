@@ -398,6 +398,48 @@ describe('config', () => {
 		});
 	});
 
+	describe('gladia', () => {
+		it('is available with a key, and has its defaults', async () => {
+			vi.stubEnv('GLADIA_API_KEY', 'test-gladia-key');
+
+			const { config, isProviderAvailable, isValidProvider } = await import('../../src/config');
+
+			expect(isValidProvider('gladia')).toBe(true);
+			expect(isProviderAvailable('gladia')).toBe(true);
+			expect(config.gladia).toEqual({
+				apiKey: 'test-gladia-key',
+				apiUrl: 'https://eu.api.gladia.io',
+				model: 'solaria-3',
+				languages: [],
+				endpointing: 0.3,
+			});
+		});
+
+		it('reads the languages and the host', async () => {
+			vi.stubEnv('GLADIA_LANGUAGES', 'en, fr,');
+			vi.stubEnv('GLADIA_API_URL', 'https://api.gladia.io/');
+
+			const { config } = await import('../../src/config');
+
+			expect(config.gladia.languages).toEqual(['en', 'fr']);
+			expect(config.gladia.apiUrl).toBe('https://api.gladia.io');
+		});
+
+		it.each([
+			['0.8', 0.8, false],
+			['0', 0.3, true],
+			['11', 0.3, true],
+			['fast', 0.3, true],
+		])('reads GLADIA_ENDPOINTING=%s as %s', async (raw, expected, warns) => {
+			vi.stubEnv('GLADIA_ENDPOINTING', raw);
+
+			const { config, configWarnings } = await import('../../src/config');
+
+			expect(config.gladia.endpointing).toBe(expected);
+			expect(configWarnings.some((w) => w.startsWith('GLADIA_ENDPOINTING'))).toBe(warns);
+		});
+	});
+
 	describe('isProviderAvailable', () => {
 		it('should return true for OpenAI when API key is set', async () => {
 			vi.stubEnv('OPENAI_API_KEY', 'test-key');

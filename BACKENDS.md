@@ -291,6 +291,38 @@ PROVIDERS_PRIORITY=mistral,openai,deepgram,gemini
 - Without a flush, Mistral ends a session about 30 s after the last audio with error code `3804` ("Timeout waiting for response from streaming transcription.") and close code 1013. That error is reported as recoverable, so the owner reopens the stream in place; every other error event is fatal
 - Mistral does not report the detected language, so finals carry no `language` field
 
+### Gladia
+Uses Gladia's live API (`/v2/live`) for transcription.
+
+**Features:**
+- WebSocket-based streaming
+- Interim and final transcriptions
+- Language auto-detection, a fixed `language`, or code-switching between several
+- One session per participant
+
+**Configuration:**
+```bash
+GLADIA_API_KEY=your-key-here
+GLADIA_MODEL=solaria-3
+GLADIA_API_URL=https://eu.api.gladia.io
+GLADIA_LANGUAGES=                 # e.g. en,fr; empty = detect
+GLADIA_ENDPOINTING=0.3            # Seconds of silence that end an utterance (0.01 to 10)
+
+# Make Gladia the default provider
+PROVIDERS_PRIORITY=gladia,openai,deepgram,gemini
+```
+
+**Technical Details:**
+- Two steps: `POST /v2/live` with the `x-gladia-key` header and the session settings returns a WebSocket URL, and the audio goes to that URL. The URL carries a token, so it is never logged; the session id is
+- Audio is sent as binary frames of 16 kHz PCM decoded from the client's Opus
+- The interims and the final of one utterance share a `message_id`. The final carries `language`
+- Gladia ends an utterance after `endpointing` seconds of silence in the audio. `0.3` is sent instead of Gladia's own default, which cut sentences at every short pause
+- Gladia has no message that ends an utterance. `forceCommit()` sends `endpointing` + 0.3 s of silence; the final came about 0.2 s later (measured 2026-12-29). The session stays open
+- Gladia closes a session with code 1000 after about 60 s without audio (measured). It is a normal close, not an error: the participant's next audio opens a new session
+- The backend closes the socket with code 1000. With any other code the session keeps running at Gladia for a while (still `processing` after 20 s, measured) and counts against the concurrency limit of the account
+- Each participant who talks uses one live session of the account. When none is free, Gladia answers the POST with HTTP 429, and the participant is retried with the usual backoff
+- `updatePrompt()` is a no-op: Gladia takes no prompt
+
 ## Architecture
 
 ### Backend Interface
@@ -387,7 +419,7 @@ stores `negotiatedFormat` to build the WebSocket URL), that side effect will be 
 `getDesiredAudioFormat` is called on the new backend instance, so the behaviour is correct.
 
 **PCM mode (default):** Return `{ encoding: 'l16', sampleRate: <rate> }` to receive decoded
-16-bit mono PCM at that rate. OpenAI uses 24 kHz; Gemini, Mistral and xAI (`l16`) use 16 kHz.
+16-bit mono PCM at that rate. OpenAI uses 24 kHz; Gemini, Mistral, Gladia and xAI (`l16`) use 16 kHz.
 
 **Raw pass-through mode:** Return the input encoding unchanged (mirror `inputFormat.encoding`)
 to skip decoding entirely. Useful when the provider natively supports the client's format.

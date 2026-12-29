@@ -58,6 +58,14 @@ Measured provider behaviour and the `TranscriptionBackend` contract itself live 
 - Error code `3804` (idle timeout, ~30 s after unflushed audio) is recoverable; other errors are fatal. See BACKENDS.md for measured behaviour
 - The CF Worker forwards `MISTRAL_API_KEY` (as `''` when unset -> provider disabled) and, when set, `MISTRAL_MODEL` to the container via `buildContainerEnvVars`
 
+**Gladia**
+- `connect()` creates a session (`POST <GLADIA_API_URL>/v2/live`, `x-gladia-key` header), then opens the WebSocket URL from the answer. The URL carries a token: never log it. `close()` during either step aborts it without `onError`
+- Sends 16 kHz PCM as binary frames. The connection's `language` wins over `GLADIA_LANGUAGES`; it is cut to the two-letter code
+- `forceCommit()` injects `GLADIA_ENDPOINTING` + 0.3 s of silence, because Gladia has no flush message. The session stays open
+- `close()` must use code 1000. Any other code leaves the session running at Gladia, where it holds a concurrency slot
+- Gladia's own close after ~60 s without audio reaches `onClosed`, not `onError`: the next media frame opens a new session. An utterance with interims and no final gets its last interim as the final. See BACKENDS.md for measured behaviour
+- The CF Worker forwards `GLADIA_API_KEY` (as `''` when unset -> provider disabled) and, when set, `GLADIA_MODEL`/`GLADIA_API_URL`/`GLADIA_LANGUAGES`/`GLADIA_ENDPOINTING` to the container via `buildContainerEnvVars`
+
 ## Adding a new backend
 
 Caption-shaping helpers already exist and are provider-neutral: `endsSentence` lives in `src/backends/sentenceEnd.ts` (shared by the xAI cap and the granular segmenter), and `heldSegment`, `splitLongSegment` and `cutTextBeforeWord` in `src/backends/XAIBackend.ts` are pure functions over a transcript and its `{ text, start, end, speaker }` words (see the long-turn cap notes under xAI). Deepgram and OpenAI can both return word timestamps, so a long final from either could be shaped the same way. A second backend that needs them should lift them next to `sentenceEnd.ts`, not reimplement them.

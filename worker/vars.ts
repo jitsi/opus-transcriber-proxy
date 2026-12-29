@@ -428,6 +428,13 @@ export const WORKER_VARS = {
 	MISTRAL_API_KEY: { container: def('') },
 	MISTRAL_MODEL: tunable(str()),
 
+	// --- Gladia. The key is forwarded as '' when unset (provider disabled). GLADIA_API_URL gets the key.
+	GLADIA_API_KEY: { container: def('') },
+	GLADIA_API_URL: tunable(url('https', 'gladia.io')),
+	GLADIA_MODEL: tunable(str()),
+	GLADIA_LANGUAGES: tunable(str()),
+	GLADIA_ENDPOINTING: tunable(float(0.01, 10)),
+
 	// --- Speech-to-speech translation (/translate). In the CF deployment the Worker serves it
 	// (worker/translationRuntime.ts); forwarding is for a standalone container that serves it itself.
 	OPENAI_TRANSLATION_API_KEY: { container: IF_SET },

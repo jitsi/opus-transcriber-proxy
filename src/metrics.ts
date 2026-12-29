@@ -54,6 +54,7 @@ export type MetricName =
 	| 'deepgram_api_error'
 	| 'xai_api_error'
 	| 'mistral_api_error'
+	| 'gladia_api_error'
 	| 'agent_decoder_failure'
 	| 'agent_media_dropped';
 
